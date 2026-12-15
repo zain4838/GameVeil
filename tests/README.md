@@ -15,6 +15,18 @@ python tests/eval_frames.py path/to/frames tests/labels_gta6_trailers.json
 | Strict: swimwear scenes caught | almost none (0/9 beach-video frames) | 5/9 trailer scenes, 9/9 beach-video frames |
 | Strict: false-alarm frames (no swimwear or nudity) | n/a | 1/126 (a car seat; two-scan confirmation usually filters it) |
 
+## v1.0.5: review round
+
+Each rule switched off in turn on all 818 frames. Removed because they changed nothing: the
+male-chest overlap rule (the face rule covers it) and the "skin ring on top of belly context"
+requirement, whose removal added one real catch in the trailers (standard 2/9, strict 5/9, no new
+false covers). Kept: the face rule (without it, 2 more covers on men and a false cover in a trailer)
+and the belly context for covered classes (4 of 24 strict catches depend on it).
+
+Tried and rejected for the tracker: moving lost covers with the whole camera shift, and letting a
+lost cover keep searching. Together: pool fight +12 hits but beach clip strays 10 -> 30 of 145.
+Not a net win.
+
 ## v1.0.4: tracking between scans (30 fps clips)
 
 Two 5-second clips captured at 30 fps (a fight at a pool party, a woman walking at a beach gym),

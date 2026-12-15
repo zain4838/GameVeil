@@ -39,7 +39,7 @@ import threading
 import time
 from ctypes import wintypes
 
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.5"
 FROZEN = getattr(sys, "frozen", False)  # True when running as GameVeil.exe
 BASE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 
@@ -164,7 +164,7 @@ def load_labels():
 CONTEXT_SKIN = "BELLY_EXPOSED"            # a bare belly next to it = swimwear/underwear, not a T-shirt
 # Covered classes fire on clothed people (shirts, shorts, a man's back, a cap) at 0.3-0.73,
 # so they need a clearly bare belly next to them: bikinis score 0.67-0.79 there, crop tops ~0.5.
-NEEDS_CONTEXT = {"FEMALE_BREAST_COVERED", "FEMALE_GENITALIA_COVERED", "BUTTOCKS_COVERED"}
+NEEDS_CONTEXT = {"FEMALE_BREAST_COVERED", "FEMALE_GENITALIA_COVERED"}
 COVERED_SKIN = 0.60                      # belly score that counts as context for covered classes
 EXPLICIT_SKIN = 0.30                     # belly score that counts as context for explicit classes
 SURE_EXPLICIT = 0.75                     # explicit classes this confident need no context (a man's bare chest hit 0.71)
@@ -182,7 +182,6 @@ BELOW_CLASSES = {"FEMALE_BREAST_COVERED", "FEMALE_BREAST_EXPOSED"}
 FEMALE_ONLY = {"FEMALE_BREAST_COVERED", "FEMALE_BREAST_EXPOSED",
                "FEMALE_GENITALIA_COVERED", "FEMALE_GENITALIA_EXPOSED"}
 FACE_GATE = 0.40                         # a face this confident decides whose body it is
-CONTEXT_RING = 0.30                      # skin ring needed on top of belly/confidence context
 SHOW_NOW = 0.45                          # covers this confident skip two-scan confirmation (the context
                                          # rules already reject clothed people; 0 false alarms unconfirmed)
 PEOPLE_GATE = 0.30                       # any class this confident = people on screen -> full-res scans
@@ -195,15 +194,6 @@ def _near(a, b, k=1.0):
     bx, by, bw, bh = b[:4]
     m = k * max(bw, bh)
     return not (ax + aw < bx - m or bx + bw + m < ax or ay + ah < by - m or by + bh + m < ay)
-
-
-def _iou(a, b):
-    ax, ay, aw, ah = a[:4]
-    bx, by, bw, bh = b[:4]
-    ix = max(0.0, min(ax + aw, bx + bw) - max(ax, bx))
-    iy = max(0.0, min(ay + ah, by + bh) - max(ay, by))
-    inter = ix * iy
-    return inter / (aw * ah + bw * bh - inter + 1e-9)
 
 
 def _owner_face(d, faces):
@@ -225,11 +215,10 @@ def _owner_face(d, faces):
 def select_covers(dets, classes, thr, context=True):
     """dets: [(x, y, w, h, label, score)] from Detector.scan. Returns the ones to cover.
 
-    Without context the model covers T-shirts, clouds and bare male chests; the
-    rules keep swimwear and nudity and drop those."""
+    Without context the model covers T-shirts, caps, jeans and bare male chests; the
+    rules keep swimwear and nudity and drop those (see tests/README.md for the data)."""
     belly = [d for d in dets if d[4] == CONTEXT_SKIN and d[5] >= EXPLICIT_SKIN]
     bare = [d for d in belly if d[5] >= COVERED_SKIN]
-    male = [d for d in dets if d[4] == "MALE_BREAST_EXPOSED" and d[5] >= 0.30]
     faces = [d for d in dets if d[4] in ("FACE_MALE", "FACE_FEMALE") and d[5] >= FACE_GATE]
     out = []
     for d in dets:
@@ -243,14 +232,12 @@ def select_covers(dets, classes, thr, context=True):
             by_skin = rule is not None and score >= rule[0] and ring >= rule[1]
             if label in NEEDS_CONTEXT:
                 ctx = score >= SURE_COVERED or any(_near(d, b) for b in bare)
-                if not (by_skin or (ctx and ring >= CONTEXT_RING)):
+                if not (by_skin or ctx):
                     continue
             if label in EXPLICIT:
                 ctx = score >= SURE_EXPLICIT or any(_near(d, b) for b in belly)
-                if not (by_skin or (ctx and ring >= CONTEXT_RING)):
+                if not (by_skin or ctx):
                     continue
-            if label == "FEMALE_BREAST_EXPOSED" and any(_iou(d, m) > 0.3 for m in male):
-                continue
             if label in FEMALE_ONLY and _owner_face(d, faces) == "FACE_MALE":
                 continue  # a "female" hit on a man (bare chest, tank top, shirt)
         out.append(d)
@@ -332,7 +319,9 @@ class Tracks:
             mx, my = max(6, tw // 2), max(6, th // 2)  # search half a patch around the last position
             H, W = g.shape
             x0, y0, x1, y1 = max(0, x - mx), max(0, y - my), min(W, x + tw + mx), min(H, y + th + my)
-            if x1 - x0 < tw or y1 - y0 < th:
+            if x1 - x0 < tw or y1 - y0 < th:  # patch runs off the screen edge: hold it
+                t["lost"] = True
+                keep.append(t)
                 continue
             res = cv2.matchTemplate(g[y0:y1, x0:x1], t["tpl"], cv2.TM_CCOEFF_NORMED)
             _, score, _, loc = cv2.minMaxLoc(res)
@@ -423,9 +412,8 @@ class Detector:
         self.classes = set(classes)
         self.thr = threshold
         # Classes worth extracting: the ones we cover plus the context ones.
-        keep = self.classes | {CONTEXT_SKIN, "MALE_BREAST_EXPOSED", "FACE_MALE", "FACE_FEMALE"}
+        keep = self.classes | {CONTEXT_SKIN, "FACE_MALE", "FACE_FEMALE"}
         self.relevant = np.array([i for i, l in enumerate(self.labels) if l in keep])
-        self.want = np.array([l in self.classes for l in self.labels])
 
     def geometry(self, h, w, res=None):
         s = (res or self.res) / max(h, w)
@@ -684,6 +672,8 @@ def worker(state, args):
             last_submit, urgent, fresh = now, False, False
 
         boxes = tracks.boxes()
+        if moved and len(boxes) == len(state.boxes):  # redraw only if a cover really moved (>= 2 px)
+            moved = any(max(abs(p - q) for p, q in zip(nb, ob)) >= 2 for nb, ob in zip(boxes, state.boxes))
         with state.lock:
             if boxes:
                 state.last_hit = time.perf_counter()
@@ -998,6 +988,7 @@ def selftest(args):
     det.sess.run = lambda *a, **k: [fake]
     boxes = det.detect(skin, res=320)
     assert len(boxes) == 1 and abs(boxes[0][2] - 320) < 1, boxes  # 40px at 320 -> 320px at 2560
+    fake[0, 4 + L.index("BUTTOCKS_EXPOSED"), 0] = 0.6  # not sure enough to skip the skin check
     assert det.detect(frame, res=320) == [], "no skin around it (clothing): dropped"
     # Skin check: a covered chest over fabric (T-shirt, dress) is dropped, over skin it's kept.
     fake[:] = 0
@@ -1009,13 +1000,6 @@ def selftest(args):
     fake[0, :4, 1] = [160, 60, 14, 14]
     fake[0, 4 + L.index("FACE_MALE"), 1] = 0.8
     assert det.detect(skin, res=320) == [], "a 'female' hit under a male face must be dropped"
-    # A "female breast" on a male chest is dropped.
-    fake[:] = 0
-    fake[0, :4, 0] = fake[0, :4, 1] = [160, 90, 40, 20]
-    fake[0, 4 + L.index("FEMALE_BREAST_EXPOSED"), 0] = 0.67
-    fake[0, 4 + L.index("MALE_BREAST_EXPOSED"), 1] = 0.38
-    labels_found = [c[4] for c in det.detect(skin, detail=True, res=320)]
-    assert "FEMALE_BREAST_EXPOSED" not in labels_found, "male chest must not count as female breast"
     det.sess.run = real_run
     # Two-scan confirmation.
     weak, strong = (0, 0, 50, 50, "BUTTOCKS_EXPOSED", 0.4), (0, 0, 50, 50, "BUTTOCKS_EXPOSED", 0.9)

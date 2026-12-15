@@ -27,3 +27,8 @@ The exe isn't code-signed, so Windows SmartScreen may say "Windows protected you
 - **No flicker from missed scans:** 1 short gap in 600 test frames.
 - Detection now runs in its own thread, so a slow scan never freezes the covers.
 - `--stats` also shows the tracker's time per frame (about 3 ms).
+
+## What's new in 1.0.5
+
+- Review round: three rules that no longer changed any result on the 818 test frames were removed (the tracker and skin check made them redundant). One of them was blocking a real catch: trailer test set now 2/9 on standard (was 1/9) and 5/9 on strict (was 4/9), with no new false covers.
+- Covers are only redrawn when one really moved: about 15% fewer redraws, which matters with blur and pixelate.
