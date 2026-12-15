@@ -44,6 +44,17 @@ To uninstall, run `GameVeil.exe --uninstall`.
 The model was trained on photos, and game characters usually score lower than real people,
 so `standard` sits below NudeNet's usual 0.4–0.5.
 
+**How it avoids covering the wrong things.** Without extra rules, the model covers T-shirts,
+clouds and bare male chests. GameVeil checks context before covering anything:
+
+- A bikini or underwear detection needs a bare belly next to it.
+- A nudity detection needs a bare belly next to it, or high confidence.
+- Weak detections must show up in two scans in a row.
+
+It looks at a 640 px view of the screen, and a sharper 960 px view whenever people are on screen.
+Tested on frames from the official GTA VI trailers, standard had no false alarms and strict caught
+the swimwear scenes with one false alarm in 126 frames (see [tests/README.md](tests/README.md)).
+
 | Style | Looks like | Cost |
 |---|---|---|
 | **blackout** (default) | solid black box, nothing visible | lowest |
@@ -103,14 +114,17 @@ Add options after the exe in the shortcut's Target (for example
 | `--cap 0.35` | 0.35 | if covers add up to more than this share of the screen, all are blurred |
 | `--hold 0.35` | 0.35 | seconds a box stays after its last detection |
 | `--monitor 1` | 0 | for a second screen |
+| `--res 960` | 960 | sharper view used when people are on screen (multiple of 32) |
+| `--light-res 640` | 640 | view used otherwise; `0` = always use `--res` |
+| `--no-context` / `--no-confirm` | off | turn off the context rules / two-scan confirmation |
 | `--device cpu` | gpu | only if DirectML fails |
 | `--cores 10,11` | off | pin to one physical core (logical 10,11) if you want it fully fenced off |
 | `--priority normal` | below | if the game is maxing the CPU and caging gets slow |
 
 ## Limits
 
-- Covers rectangles, not outlines. The model sometimes misses things (odd angles,
-  very dark scenes), so treat it as a strong filter, not a guarantee.
+- Covers rectangles, not outlines. The model sometimes misses things (dark night scenes,
+  people seen from far behind), so treat it as a strong filter, not a guarantee.
 - Expect roughly 50–120 ms from content appearing to the box appearing.
   The idle scan rate is the main factor.
 - If Windows can't hide the overlay from capture (older than 10 version 2004),

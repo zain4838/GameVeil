@@ -39,7 +39,7 @@ import threading
 import time
 from ctypes import wintypes
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 FROZEN = getattr(sys, "frozen", False)  # True when running as GameVeil.exe
 BASE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 
@@ -157,8 +157,71 @@ def load_labels():
     return FALLBACK_LABELS
 
 
+# Context rules, tuned on frames from the official GTA VI trailers (see tests/README.md).
+CONTEXT_SKIN = "BELLY_EXPOSED"            # a bare belly next to it = swimwear/underwear, not a T-shirt
+NEEDS_CONTEXT = {"FEMALE_BREAST_COVERED", "FEMALE_GENITALIA_COVERED"}
+SURE_EXPLICIT = 0.60                     # explicit classes this confident need no context
+SURE_COVERED = 0.85                      # covered classes this confident need no context
+PEOPLE_GATE = 0.30                       # any class this confident = people on screen -> full-res scans
+FLOOR = 0.25                             # lowest score considered at all
+
+
+def _near(a, b, k=1.0):
+    """Box a overlaps box b grown by k x b's larger side."""
+    ax, ay, aw, ah = a[:4]
+    bx, by, bw, bh = b[:4]
+    m = k * max(bw, bh)
+    return not (ax + aw < bx - m or bx + bw + m < ax or ay + ah < by - m or by + bh + m < ay)
+
+
+def _iou(a, b):
+    ax, ay, aw, ah = a[:4]
+    bx, by, bw, bh = b[:4]
+    ix = max(0.0, min(ax + aw, bx + bw) - max(ax, bx))
+    iy = max(0.0, min(ay + ah, by + bh) - max(ay, by))
+    inter = ix * iy
+    return inter / (aw * ah + bw * bh - inter + 1e-9)
+
+
+def select_covers(dets, classes, thr, context=True):
+    """dets: [(x, y, w, h, label, score)] from Detector.scan. Returns the ones to cover.
+
+    Without context the model covers T-shirts, clouds and bare male chests; the
+    rules keep swimwear and nudity and drop those."""
+    belly = [d for d in dets if d[4] == CONTEXT_SKIN and d[5] >= 0.30]
+    male = [d for d in dets if d[4] == "MALE_BREAST_EXPOSED" and d[5] >= 0.30]
+    out = []
+    for d in dets:
+        label, score = d[4], d[5]
+        if label not in classes or score < thr:
+            continue
+        if context:
+            skin = any(_near(d, b) for b in belly)
+            if label in NEEDS_CONTEXT and not (skin or score >= SURE_COVERED):
+                continue
+            if label in EXPLICIT and not (skin or score >= SURE_EXPLICIT):
+                continue
+            if label == "FEMALE_BREAST_EXPOSED" and any(_iou(d, m) > 0.3 for m in male):
+                continue
+        out.append(d)
+    return out
+
+
+def confirm(covers, previous):
+    """Two-scan confirmation: a cover below SURE_EXPLICIT is shown only if the previous
+    scan had one nearby too. One-frame flukes never appear; confident hits do at once."""
+    return [c for c in covers if c[5] >= SURE_EXPLICIT or any(_near(c, p, 0.5) for p in previous)]
+
+
 class Detector:
-    def __init__(self, model_path, res, classes, threshold, device):
+    """NudeNet (YOLOv8) on ONNX Runtime.
+
+    Input sizes are the long side of the model input. The input keeps the screen's
+    aspect ratio (NudeNet's models accept any multiple of 32), so a 16:9 screen
+    becomes e.g. 960x544 instead of being letterboxed into a square where almost
+    half the pixels would be padding."""
+
+    def __init__(self, model_path, res, classes, threshold, device, frame_shape=(1440, 2560), extra_res=()):
         so = ort.SessionOptions()
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
@@ -180,53 +243,83 @@ class Detector:
         self.provider = self.sess.get_providers()[0]
         self.inp = self.sess.get_inputs()[0].name
         self.res = res
-        self.thr = threshold
-
         self.labels = load_labels()
         n_classes = self.sess.get_outputs()[0].shape[1] - 4
         if n_classes != len(self.labels):
             raise RuntimeError(f"model has {n_classes} classes but {len(self.labels)} labels are known")
         self.set_filter(classes, threshold)
 
-        self.canvas = np.zeros((res, res, 3), np.uint8)
-        self.blob = np.zeros((1, 3, res, res), np.float32)
-        # Warm-up: DirectML compiles its shaders on the first run. Do it now, not mid-game.
-        for _ in range(3):
-            self.sess.run(None, {self.inp: self.blob})
+        self.buffers = {}
+        # Warm-up for the monitor's shape at every size we'll use: DirectML compiles
+        # shaders per input size on first use. Do it now, not mid-game.
+        for r in {res, *extra_res}:
+            _, _, _, pw, ph = self.geometry(*frame_shape, res=r)
+            blob = self.buffer(ph, pw)[1]
+            for _ in range(2):
+                self.sess.run(None, {self.inp: blob})
 
     def set_filter(self, classes, threshold):
         unknown = set(classes) - set(self.labels)
         if unknown:
             raise RuntimeError(f"unknown classes: {', '.join(sorted(unknown))}")
-        self.want = np.array([l in classes for l in self.labels])
+        self.classes = set(classes)
         self.thr = threshold
+        # Classes worth extracting: the ones we cover plus the context ones.
+        keep = self.classes | {CONTEXT_SKIN, "MALE_BREAST_EXPOSED"}
+        self.relevant = np.array([i for i, l in enumerate(self.labels) if l in keep])
+        self.want = np.array([l in self.classes for l in self.labels])
 
-    def detect(self, frame):
-        """frame: HxWx(3|4) uint8 BGR(A). Returns [(x, y, w, h)] in frame pixels."""
-        h, w = frame.shape[:2]
-        s = self.res / max(h, w)
+    def geometry(self, h, w, res=None):
+        s = (res or self.res) / max(h, w)
         nw, nh = max(1, int(round(w * s))), max(1, int(round(h * s)))
+        return s, nw, nh, -(-nw // 32) * 32, -(-nh // 32) * 32
+
+    def buffer(self, ph, pw):
+        if (ph, pw) not in self.buffers:
+            self.buffers[(ph, pw)] = (np.zeros((ph, pw, 3), np.uint8), np.zeros((1, 3, ph, pw), np.float32))
+        return self.buffers[(ph, pw)]
+
+    def scan(self, frame, res=None):
+        """Run the model once. Returns (dets, people): dets = [(x, y, w, h, label, score)]
+        for the relevant classes (per-class NMS, score >= FLOOR) in frame pixels;
+        people = any class at all scored >= PEOPLE_GATE somewhere."""
+        h, w = frame.shape[:2]
+        s, nw, nh, pw, ph = self.geometry(h, w, res)
+        canvas, blob = self.buffer(ph, pw)
         # Nearly free pre-decimation (strided view) so the real resize touches few pixels.
         step = max(1, int(1 / s) // 2)
         src = np.ascontiguousarray(frame[::step, ::step, :3])
         small = cv2.resize(src, (nw, nh), interpolation=cv2.INTER_AREA)
-        self.canvas[:] = 0
-        self.canvas[:nh, :nw] = small
+        canvas[:] = 0
+        canvas[:nh, :nw] = small
         # BGR HWC uint8 -> RGB CHW float32 [0,1], into a preallocated buffer.
-        np.multiply(self.canvas[:, :, ::-1].transpose(2, 0, 1), 1 / 255.0, out=self.blob[0], casting="unsafe")
+        np.multiply(canvas[:, :, ::-1].transpose(2, 0, 1), 1 / 255.0, out=blob[0], casting="unsafe")
 
-        out = self.sess.run(None, {self.inp: self.blob})[0][0]  # (4 + classes, anchors)
+        out = self.sess.run(None, {self.inp: blob})[0][0]  # (4 + classes, anchors)
         scores = out[4:]
-        cls = scores.argmax(0)
-        best = scores[cls, np.arange(scores.shape[1])]
-        keep = (best >= self.thr) & self.want[cls]
-        if not keep.any():
-            return []
-        b = out[:4, keep].T / s
-        conf = best[keep]
+        people = bool(scores.max() >= PEOPLE_GATE)
+        rel = scores[self.relevant]                        # (relevant classes, anchors)
+        ci, ai = np.nonzero(rel >= FLOOR)                  # every (class, anchor) pair worth a look
+        if ai.size == 0:
+            return [], people
+        conf = rel[ci, ai]
+        b = out[:4, ai].T / s
         rects = np.stack([b[:, 0] - b[:, 2] / 2, b[:, 1] - b[:, 3] / 2, b[:, 2], b[:, 3]], 1)
-        idx = cv2.dnn.NMSBoxes(rects.tolist(), conf.tolist(), self.thr, 0.45)
-        return [tuple(map(float, rects[i])) for i in np.array(idx).reshape(-1)]
+        labels = self.relevant[ci]
+        dets = []
+        for c in np.unique(labels):                        # NMS per class
+            m = np.flatnonzero(labels == c)
+            idx = cv2.dnn.NMSBoxes(rects[m].tolist(), conf[m].tolist(), FLOOR, 0.45)
+            for i in np.array(idx).reshape(-1):
+                j = m[i]
+                dets.append(tuple(map(float, rects[j])) + (self.labels[c], float(conf[j])))
+        return dets, people
+
+    def detect(self, frame, detail=False, res=None, context=True):
+        """Covers for one frame: scan + context rules (no two-scan confirmation)."""
+        dets, _ = self.scan(frame, res)
+        covers = select_covers(dets, self.classes, self.thr, context)
+        return covers if detail else [c[:4] for c in covers]
 
 
 # --------------------------------------------------------------------------- capture
@@ -246,7 +339,7 @@ class Capture:
                 pass
         if self.cam is None:
             import mss
-            self.sct = mss.mss()
+            self.sct = getattr(mss, "MSS", mss.mss)()
             self.mon = self.sct.monitors[monitor + 1]
 
     def grab(self):
@@ -282,6 +375,7 @@ class State:
         self.toast = None  # (text, seconds), consumed by the overlay thread
         self.n_scans = self.n_unchanged = 0
         self.t_grab = self.t_infer = 0.0
+        self.n_full = 0
 
 
 def filter_for(state, args):
@@ -294,19 +388,24 @@ def worker(state, args):
     try:
         cap = Capture(args.monitor)
         thr, classes = filter_for(state, args)
-        det = Detector(args.model, args.res, classes, thr, args.device)
+        det = Detector(args.model, args.res, classes, thr, args.device, args.frame_shape,
+                       extra_res=(args.light_res,) if args.light_res else ())
     except Exception as e:
         state.error = f"startup failed: {e}"
         state.quit = True
         return
     print(f"  capture : {cap.name}")
-    print(f"  model   : {os.path.basename(args.model)} @ {args.res}px on {det.provider}")
+    sizes = f"{args.light_res}px, {args.res}px when people are on screen" if args.light_res else f"{args.res}px"
+    print(f"  model   : {os.path.basename(args.model)} @ {sizes} on {det.provider}")
+    print(f"  context : {'on' if not args.no_context else 'OFF'}")
     idle = args.scan_fps or "12-20 (by level)"
     print(f"  scanning: {idle} fps idle, {args.track_fps} fps while caging")
     state.ready = True
 
     applied_filter = state.filter_version
     had_boxes = False
+    previous = []          # last scan's covers, for two-scan confirmation
+    people_until = 0.0     # full-res scans until this time
     next_t = time.perf_counter()
     while not state.quit:
         if not state.enabled:
@@ -316,6 +415,7 @@ def worker(state, args):
             applied_filter = state.filter_version
             thr, classes = filter_for(state, args)
             det.set_filter(classes, thr)
+            previous = []
             with state.lock:
                 state.boxes = []
         now = time.perf_counter()
@@ -335,7 +435,16 @@ def worker(state, args):
                 state.last_hit = t1
             continue
         try:
-            boxes = det.detect(frame)
+            full = not args.light_res or t1 < people_until
+            dets, people = det.scan(frame, args.res if full else args.light_res)
+            if not full and people:  # someone appeared: look again, properly, right now
+                full = True
+                dets, people = det.scan(frame, args.res)
+            if people:
+                people_until = time.perf_counter() + 2.0
+            covers = select_covers(dets, det.classes, det.thr, not args.no_context)
+            boxes = [c[:4] for c in (covers if args.no_confirm else confirm(covers, previous))]
+            previous = covers
         except Exception as e:
             state.error = f"detection failed: {e}"
             state.quit = True
@@ -350,6 +459,7 @@ def worker(state, args):
                 state.last_hit = t2
                 state.version += 1
         state.n_scans += 1
+        state.n_full += full
         state.t_grab += t1 - t0
         state.t_infer += t2 - t1
     cap.close()
@@ -441,6 +551,7 @@ class Overlay:
         self.stat_t = time.perf_counter()
         self.stat_cpu = time.process_time()
         self.stat_n = 0
+        self.stat_full = 0
 
     def hide(self):
         if self.visible:
@@ -529,10 +640,11 @@ class Overlay:
         cpu = (time.process_time() - self.stat_cpu) / dt * 100
         grab = s.t_grab / max(1, s.n_scans) * 1000
         infer = s.t_infer / max(1, s.n_scans) * 1000
-        print(f"  [stats] {n / dt:4.1f} scans/s | unchanged {s.n_unchanged} | grab {grab:4.1f} ms | "
-              f"detect {infer:4.1f} ms | CPU {cpu:4.1f}% of one thread "
+        full = (s.n_full - self.stat_full) / max(1, n) * 100
+        print(f"  [stats] {n / dt:4.1f} scans/s ({full:3.0f}% full-res) | unchanged {s.n_unchanged} | "
+              f"grab {grab:4.1f} ms | detect {infer:4.1f} ms | CPU {cpu:4.1f}% of one thread "
               f"({cpu / os.cpu_count():.2f}% of the 7500F)")
-        self.stat_t, self.stat_cpu, self.stat_n = now, time.process_time(), s.n_scans
+        self.stat_t, self.stat_cpu, self.stat_n, self.stat_full = now, time.process_time(), s.n_scans, s.n_full
 
     def tick(self):
         s = self.state
@@ -629,7 +741,7 @@ def uninstall():
 def selftest(args):
     """Headless check used by the build: model loads, inference runs, capture libs import."""
     thr, classes = LEVELS["strict"]
-    det = Detector(args.model, args.res, classes, thr, "cpu")
+    det = Detector(args.model, args.res, classes, thr, "cpu", extra_res=(args.light_res,))
     frame = np.zeros((1440, 2560, 4), np.uint8)
     t = time.perf_counter()
     for _ in range(10):
@@ -638,14 +750,31 @@ def selftest(args):
     assert boxes == [], boxes
     # Exercise the box/NMS path with a fake model output.
     real_run = det.sess.run
-    fake = np.zeros((1, 4 + len(det.want), 6), np.float32)
-    idx = int(np.argmax(det.want))
+    L = det.labels
+    fake = np.zeros((1, 4 + len(L), 6), np.float32)
     fake[0, :4, 0] = [160, 90, 40, 20]
-    fake[0, 4 + idx, 0] = 0.9
+    fake[0, 4 + L.index("BUTTOCKS_EXPOSED"), 0] = 0.9
     det.sess.run = lambda *a, **k: [fake]
-    boxes = det.detect(frame)
-    det.sess.run = real_run
+    boxes = det.detect(frame, res=320)
     assert len(boxes) == 1 and abs(boxes[0][2] - 320) < 1, boxes  # 40px at 320 -> 320px at 2560
+    # Context rules: a covered chest alone (T-shirt) is dropped; next to a bare belly it's kept.
+    fake[:] = 0
+    fake[0, :4, 0] = [160, 90, 40, 20]
+    fake[0, 4 + L.index("FEMALE_BREAST_COVERED"), 0] = 0.6
+    assert det.detect(frame, res=320) == [], "covered chest without context must be dropped"
+    fake[0, :4, 1] = [160, 120, 40, 20]
+    fake[0, 4 + L.index("BELLY_EXPOSED"), 1] = 0.7
+    assert len(det.detect(frame, res=320)) == 1, "covered chest next to bare belly must be kept"
+    # A "female breast" on a male chest is dropped.
+    fake[:] = 0
+    fake[0, :4, 0] = fake[0, :4, 1] = [160, 90, 40, 20]
+    fake[0, 4 + L.index("FEMALE_BREAST_EXPOSED"), 0] = 0.67
+    fake[0, 4 + L.index("MALE_BREAST_EXPOSED"), 1] = 0.38
+    assert det.detect(frame, res=320) == [], "male chest must not count as female breast"
+    det.sess.run = real_run
+    # Two-scan confirmation.
+    weak, strong = (0, 0, 50, 50, "BUTTOCKS_COVERED", 0.4), (0, 0, 50, 50, "BUTTOCKS_EXPOSED", 0.9)
+    assert confirm([weak], []) == [] and confirm([weak], [weak]) == [weak] and confirm([strong], []) == [strong]
     # Visibility guards.
     W, H = 2560, 1440
     small = plan_covers([(100, 100, 200, 300)], W, H, 0.15, 40, "blackout", 0.12, 0.35)
@@ -683,7 +812,12 @@ def parse_args():
     p.add_argument("--monitor", type=int, default=0, help="monitor index (0 = primary)")
     p.add_argument("--device", choices=["gpu", "cpu"], default="gpu", help="gpu = 6800 XT via DirectML")
     p.add_argument("--model", default=None, help="path to a NudeNet .onnx model (default: bundled 320n)")
-    p.add_argument("--res", type=int, default=320, help="model input size (320 for 320n, 640 for 640m)")
+    p.add_argument("--res", type=int, default=960,
+                   help="model input long side when people are on screen (multiple of 32)")
+    p.add_argument("--light-res", type=int, default=640,
+                   help="model input long side otherwise; 0 = always use --res")
+    p.add_argument("--no-context", action="store_true", help="disable the context rules (raw model output)")
+    p.add_argument("--no-confirm", action="store_true", help="disable two-scan confirmation")
     p.add_argument("--classes", default=None, help="override the level's classes (comma-separated NudeNet names)")
     p.add_argument("--priority", choices=["below", "normal"], default="below", help="process CPU priority")
     p.add_argument("--cores", default=None, help="pin to logical cores, e.g. 10,11 (default: let Windows decide)")
@@ -722,10 +856,11 @@ def main():
         kernel32.SetProcessAffinityMask(proc, mask)
 
     import mss
-    with mss.mss() as sct:
+    with getattr(mss, "MSS", mss.mss)() as sct:
         if args.monitor + 1 >= len(sct.monitors):
             sys.exit(f"No monitor {args.monitor}; found {len(sct.monitors) - 1}.")
         mon = dict(sct.monitors[args.monitor + 1])
+    args.frame_shape = (mon["height"], mon["width"])
 
     print("GameVeil starting (Ctrl+Shift+B toggle, Ctrl+Shift+H help card, Ctrl+Shift+Q quit)")
     print(f"  monitor : {args.monitor} ({mon['width']}x{mon['height']}), level: {args.level}, style: {args.mode}")

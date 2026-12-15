@@ -1,0 +1,4 @@
+{"_source": "Frames every 2 s from Rockstar's official 'Grand Theft Auto VI Trailer 1' (t1_) and 'Trailer 2' (t2_), captured at 2560x1440 from the 4K stream. Frames are not included.",
+ "strict_should_cover": ["t1_022", "t1_026", "t1_038", "t1_042", "t1_044", "t1_054", "t1_056", "t2_112", "t2_126"],
+ "neutral": ["t2_020", "t2_024", "t2_026", "t1_066", "t2_092", "t2_094", "t2_096"],
+ "standard_ok": ["t1_022", "t1_038"]}
