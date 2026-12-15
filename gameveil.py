@@ -106,6 +106,32 @@ LEVELS = {
                                  "BUTTOCKS_COVERED", "MALE_BREAST_EXPOSED"]),
 }
 MODES = ["blackout", "pixelate", "blur"]
+# Idle scans per second per level; strict scans faster to keep up with dancing.
+LEVEL_SCAN_FPS = {"mild": 12, "standard": 12, "strict": 20}
+
+
+def plan_covers(boxes, mw, mh, pad, pad_max, mode, big, cap):
+    """Turn detections into [(x0, y0, x1, y1, style)] on a mw x mh screen.
+
+    Visibility guards: padding is capped at pad_max px; any single cover larger than
+    `big` of the screen is drawn as blur (see-through-ish, no detail) instead of
+    black; and if all covers together exceed `cap` of the screen, every cover is
+    blur, so the screen can never go mostly black."""
+    rects = []
+    for x, y, w, h in boxes:
+        px, py = min(w * pad, pad_max), min(h * pad, pad_max)
+        x0, y0 = max(0, int(x - px)), max(0, int(y - py))
+        x1, y1 = min(mw, int(x + w + px)), min(mh, int(y + h + py))
+        if x1 > x0 and y1 > y0:
+            rects.append((x0, y0, x1, y1))
+    screen = float(mw * mh)
+    total = sum((r[2] - r[0]) * (r[3] - r[1]) for r in rects) / screen
+    out = []
+    for r in rects:
+        area = (r[2] - r[0]) * (r[3] - r[1]) / screen
+        style = "blur" if (total > cap or (area > big and mode == "blackout")) else mode
+        out.append(r + (style,))
+    return out
 
 
 # --------------------------------------------------------------------------- model
@@ -275,7 +301,8 @@ def worker(state, args):
         return
     print(f"  capture : {cap.name}")
     print(f"  model   : {os.path.basename(args.model)} @ {args.res}px on {det.provider}")
-    print(f"  scanning: {args.scan_fps} fps idle, {args.track_fps} fps while caging")
+    idle = args.scan_fps or "12-20 (by level)"
+    print(f"  scanning: {idle} fps idle, {args.track_fps} fps while caging")
     state.ready = True
 
     applied_filter = state.filter_version
@@ -296,7 +323,8 @@ def worker(state, args):
             time.sleep(next_t - now)
             continue
         active = (now - state.last_hit) < 1.0
-        next_t = now + 1.0 / (args.track_fps if active else args.scan_fps)
+        idle_fps = args.scan_fps or LEVEL_SCAN_FPS[state.level]
+        next_t = now + 1.0 / (args.track_fps if active else idle_fps)
 
         t0 = time.perf_counter()
         frame = cap.grab()
@@ -318,7 +346,7 @@ def worker(state, args):
         if boxes:
             with state.lock:
                 state.boxes = boxes
-                state.frame = frame if state.mode != "blackout" else None
+                state.frame = frame  # a reference, not a copy; needed for blur/pixelate covers
                 state.last_hit = t2
                 state.version += 1
         state.n_scans += 1
@@ -422,13 +450,7 @@ class Overlay:
 
     def render(self, boxes, frame):
         a = self.args
-        rects = []
-        for x, y, w, h in boxes:
-            px, py = w * a.pad, h * a.pad
-            x0, y0 = max(0, int(x - px)), max(0, int(y - py))
-            x1, y1 = min(self.mw, int(x + w + px)), min(self.mh, int(y + h + py))
-            if x1 > x0 and y1 > y0:
-                rects.append((x0, y0, x1, y1))
+        rects = plan_covers(boxes, self.mw, self.mh, a.pad, a.pad_max, self.state.mode, a.big, a.cap)
         if not rects:
             self.hide()
             return
@@ -438,9 +460,8 @@ class Overlay:
         c = self.canvas
         c.delete("all")
         self.images.clear()
-        for x0, y0, x1, y1 in rects:
+        for x0, y0, x1, y1, mode in rects:
             lx, ly, w, h = x0 - ux0, y0 - uy0, x1 - x0, y1 - y0
-            mode = self.state.mode
             if mode == "blackout" or frame is None:
                 c.create_rectangle(lx, ly, lx + w, ly + h, fill="#000000", outline="")
                 continue
@@ -625,6 +646,15 @@ def selftest(args):
     boxes = det.detect(frame)
     det.sess.run = real_run
     assert len(boxes) == 1 and abs(boxes[0][2] - 320) < 1, boxes  # 40px at 320 -> 320px at 2560
+    # Visibility guards.
+    W, H = 2560, 1440
+    small = plan_covers([(100, 100, 200, 300)], W, H, 0.15, 40, "blackout", 0.12, 0.35)
+    assert small == [(70, 60, 330, 440, "blackout")], small  # pad 30 x, 45->40 y (capped)
+    huge = plan_covers([(0, 0, 1200, 900)], W, H, 0.15, 40, "blackout", 0.12, 0.35)
+    assert huge[0][4] == "blur", huge
+    many = plan_covers([(i * 500, 0, 450, 800) for i in range(5)], W, H, 0.15, 40, "pixelate", 0.12, 0.35)
+    assert all(r[4] == "blur" for r in many), many
+    assert plan_covers([(100, 100, 200, 300)], W, H, 0.15, 40, "pixelate", 0.12, 0.35)[0][4] == "pixelate"
     for mod in ("mss", "bettercam", "PIL.ImageTk"):
         importlib.import_module(mod)
     print(f"selftest ok: {det.provider}, {ms:.1f} ms/scan on CPU, providers {ort.get_available_providers()}")
@@ -641,8 +671,14 @@ def parse_args():
     p.add_argument("--threshold", type=float, default=None,
                    help="override the level's confidence threshold 0-1 (lower = more cautious)")
     p.add_argument("--pad", type=float, default=0.15, help="extra margin around each box, as a fraction of its size")
-    p.add_argument("--hold", type=float, default=0.5, help="seconds a box stays after its last detection")
-    p.add_argument("--scan-fps", type=float, default=12, help="scans per second while nothing is caged")
+    p.add_argument("--pad-max", type=int, default=40, help="cap on that margin, in pixels")
+    p.add_argument("--big", type=float, default=0.12,
+                   help="a single cover bigger than this share of the screen is blurred, not blacked out")
+    p.add_argument("--cap", type=float, default=0.35,
+                   help="if covers add up to more than this share of the screen, all are blurred")
+    p.add_argument("--hold", type=float, default=0.35, help="seconds a box stays after its last detection")
+    p.add_argument("--scan-fps", type=float, default=None,
+                   help="scans per second while nothing is caged (default: 12, or 20 on strict)")
     p.add_argument("--track-fps", type=float, default=30, help="scans per second while something is caged")
     p.add_argument("--monitor", type=int, default=0, help="monitor index (0 = primary)")
     p.add_argument("--device", choices=["gpu", "cpu"], default="gpu", help="gpu = 6800 XT via DirectML")
@@ -660,7 +696,7 @@ def parse_args():
     a.model = a.model or default_model_path()
     if a.classes:
         a.classes = [c.strip() for c in a.classes.split(",") if c.strip()]
-    if a.scan_fps <= 0 or a.track_fps <= 0:
+    if (a.scan_fps is not None and a.scan_fps <= 0) or a.track_fps <= 0:
         p.error("--scan-fps and --track-fps must be positive")
     return a
 

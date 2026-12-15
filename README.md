@@ -39,7 +39,7 @@ To uninstall, run `GameVeil.exe --uninstall`.
 |---|---|---|
 | mild | exposed breasts, genitals, buttocks, anus | 0.45 (clear cases only) |
 | **standard** (default) | same as mild | 0.35 (tuned for game graphics) |
-| strict | the above, plus lingerie/swimwear-covered breasts, groin and buttocks, and bare male chests | 0.30 |
+| strict | the above, plus lingerie/swimwear-covered breasts, groin and buttocks, and bare male chests | 0.30, and scans 20×/s instead of 12×/s to keep up with dancing |
 
 The model was trained on photos, and game characters usually score lower than real people,
 so `standard` sits below NudeNet's usual 0.4–0.5.
@@ -49,6 +49,13 @@ so `standard` sits below NudeNet's usual 0.4–0.5.
 | **blackout** (default) | solid black box, nothing visible | lowest |
 | pixelate | big mosaic blocks, about 8 across the box, so colours show but no detail | a little more |
 | blur | heavy blur (shrunk 10×, blurred, enlarged) with only vague colours; it isn't see-through | a little more |
+
+**You can always see where you're going.** Covers never take over the screen:
+
+- Each box gets a 15% margin, capped at 40 px.
+- Any single cover bigger than 12% of the screen is blurred instead of blacked out.
+- If covers add up to more than 35% of the screen, all of them switch to blur.
+- Boxes clear 0.35 s after the content is gone.
 
 ## Why it barely costs anything on this PC
 
@@ -88,10 +95,13 @@ Add options after the exe in the shortcut's Target (for example
 | `--mode blackout\|pixelate\|blur` | blackout | starting style (Ctrl+Shift+M cycles) |
 | `--threshold 0.30` | from level | override the level's confidence: lower catches more, with more false alarms |
 | `--classes A,B,...` | from level | override the level's NudeNet classes |
-| `--scan-fps 12` | 12 | raise to 20 to react faster, lower to 8 to save more |
+| `--scan-fps 12` | 12 (20 on strict) | raise to react faster, lower to save more |
 | `--track-fps 30` | 30 | rate while something is covered (follows motion) |
 | `--pad 0.15` | 0.15 | bigger margin hides lag on fast camera moves |
-| `--hold 0.5` | 0.5 | seconds a box stays after its last detection |
+| `--pad-max 40` | 40 | cap on the margin, in pixels |
+| `--big 0.12` | 0.12 | single covers bigger than this share of the screen are blurred, not black |
+| `--cap 0.35` | 0.35 | if covers add up to more than this share of the screen, all are blurred |
+| `--hold 0.35` | 0.35 | seconds a box stays after its last detection |
 | `--monitor 1` | 0 | for a second screen |
 | `--device cpu` | gpu | only if DirectML fails |
 | `--cores 10,11` | off | pin to one physical core (logical 10,11) if you want it fully fenced off |
