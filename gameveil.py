@@ -39,7 +39,7 @@ import threading
 import time
 from ctypes import wintypes
 
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 FROZEN = getattr(sys, "frozen", False)  # True when running as GameVeil.exe
 BASE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 
@@ -102,8 +102,10 @@ EXPLICIT = ["FEMALE_BREAST_EXPOSED", "FEMALE_GENITALIA_EXPOSED", "MALE_GENITALIA
 LEVELS = {
     "mild": (0.45, EXPLICIT),
     "standard": (0.35, EXPLICIT),
+    # Swimwear/underwear. Bare male chests are not covered (the model can't tell a
+    # shirtless man from nudity reliably, and in a third-person game it's the player).
     "strict": (0.30, EXPLICIT + ["FEMALE_BREAST_COVERED", "FEMALE_GENITALIA_COVERED",
-                                 "BUTTOCKS_COVERED", "MALE_BREAST_EXPOSED"]),
+                                 "BUTTOCKS_COVERED"]),
 }
 MODES = ["blackout", "pixelate", "blur"]
 # Idle scans per second per level; strict scans faster to keep up with dancing.
@@ -157,11 +159,17 @@ def load_labels():
     return FALLBACK_LABELS
 
 
-# Context rules, tuned on frames from the official GTA VI trailers (see tests/README.md).
+# Context rules, tuned on GTA VI trailer and gameplay frames (see tests/README.md).
 CONTEXT_SKIN = "BELLY_EXPOSED"            # a bare belly next to it = swimwear/underwear, not a T-shirt
-NEEDS_CONTEXT = {"FEMALE_BREAST_COVERED", "FEMALE_GENITALIA_COVERED"}
-SURE_EXPLICIT = 0.60                     # explicit classes this confident need no context
+# Covered classes fire on clothed people (shirts, shorts, a man's back, a cap) at 0.3-0.73,
+# so they need a clearly bare belly next to them: bikinis score 0.67-0.79 there, crop tops ~0.5.
+NEEDS_CONTEXT = {"FEMALE_BREAST_COVERED", "FEMALE_GENITALIA_COVERED", "BUTTOCKS_COVERED"}
+COVERED_SKIN = 0.60                      # belly score that counts as context for covered classes
+EXPLICIT_SKIN = 0.30                     # belly score that counts as context for explicit classes
+SURE_EXPLICIT = 0.75                     # explicit classes this confident need no context (a man's bare chest hit 0.71)
 SURE_COVERED = 0.85                      # covered classes this confident need no context
+SHOW_NOW = 0.45                          # covers this confident skip two-scan confirmation (the context
+                                         # rules already reject clothed people; 0 false alarms unconfirmed)
 PEOPLE_GATE = 0.30                       # any class this confident = people on screen -> full-res scans
 FLOOR = 0.25                             # lowest score considered at all
 
@@ -188,7 +196,8 @@ def select_covers(dets, classes, thr, context=True):
 
     Without context the model covers T-shirts, clouds and bare male chests; the
     rules keep swimwear and nudity and drop those."""
-    belly = [d for d in dets if d[4] == CONTEXT_SKIN and d[5] >= 0.30]
+    belly = [d for d in dets if d[4] == CONTEXT_SKIN and d[5] >= EXPLICIT_SKIN]
+    bare = [d for d in belly if d[5] >= COVERED_SKIN]
     male = [d for d in dets if d[4] == "MALE_BREAST_EXPOSED" and d[5] >= 0.30]
     out = []
     for d in dets:
@@ -196,10 +205,9 @@ def select_covers(dets, classes, thr, context=True):
         if label not in classes or score < thr:
             continue
         if context:
-            skin = any(_near(d, b) for b in belly)
-            if label in NEEDS_CONTEXT and not (skin or score >= SURE_COVERED):
+            if label in NEEDS_CONTEXT and not (score >= SURE_COVERED or any(_near(d, b) for b in bare)):
                 continue
-            if label in EXPLICIT and not (skin or score >= SURE_EXPLICIT):
+            if label in EXPLICIT and not (score >= SURE_EXPLICIT or any(_near(d, b) for b in belly)):
                 continue
             if label == "FEMALE_BREAST_EXPOSED" and any(_iou(d, m) > 0.3 for m in male):
                 continue
@@ -208,9 +216,25 @@ def select_covers(dets, classes, thr, context=True):
 
 
 def confirm(covers, previous):
-    """Two-scan confirmation: a cover below SURE_EXPLICIT is shown only if the previous
+    """Two-scan confirmation: a cover below SHOW_NOW is shown only if the previous
     scan had one nearby too. One-frame flukes never appear; confident hits do at once."""
-    return [c for c in covers if c[5] >= SURE_EXPLICIT or any(_near(c, p, 0.5) for p in previous)]
+    return [c for c in covers if c[5] >= SHOW_NOW or any(_near(c, p, 0.5) for p in previous)]
+
+
+def carry_over(boxes, shown, misses):
+    """Anti-blink: a box shown last scan that this scan missed stays up for one more
+    scan (the model often drops a real hit for a single frame). Returns (boxes, misses)."""
+    if not shown:
+        return boxes, {}
+    kept, new_misses = list(boxes), {}
+    for b in shown:
+        if any(_near(b, c, 0.5) for c in boxes):
+            continue
+        m = misses.get(tuple(b[:4]), 0) + 1
+        if m <= 1:
+            kept.append(b)
+            new_misses[tuple(b[:4])] = m
+    return kept, new_misses
 
 
 class Detector:
@@ -405,6 +429,7 @@ def worker(state, args):
     applied_filter = state.filter_version
     had_boxes = False
     previous = []          # last scan's covers, for two-scan confirmation
+    shown, misses = [], {}  # last scan's boxes, for anti-blink carry-over
     people_until = 0.0     # full-res scans until this time
     next_t = time.perf_counter()
     while not state.quit:
@@ -415,7 +440,7 @@ def worker(state, args):
             applied_filter = state.filter_version
             thr, classes = filter_for(state, args)
             det.set_filter(classes, thr)
-            previous = []
+            previous, shown, misses = [], [], {}
             with state.lock:
                 state.boxes = []
         now = time.perf_counter()
@@ -444,7 +469,8 @@ def worker(state, args):
                 people_until = time.perf_counter() + 2.0
             covers = select_covers(dets, det.classes, det.thr, not args.no_context)
             boxes = [c[:4] for c in (covers if args.no_confirm else confirm(covers, previous))]
-            previous = covers
+            boxes, misses = carry_over(boxes, shown, misses)
+            previous, shown = covers, boxes
         except Exception as e:
             state.error = f"detection failed: {e}"
             state.quit = True
@@ -552,6 +578,8 @@ class Overlay:
         self.stat_cpu = time.process_time()
         self.stat_n = 0
         self.stat_full = 0
+        self.stat_grab = self.stat_infer = 0.0
+        self.stat_unch = 0
 
     def hide(self):
         if self.visible:
@@ -638,13 +666,15 @@ class Overlay:
             return
         n = s.n_scans - self.stat_n
         cpu = (time.process_time() - self.stat_cpu) / dt * 100
-        grab = s.t_grab / max(1, s.n_scans) * 1000
-        infer = s.t_infer / max(1, s.n_scans) * 1000
+        # Averages over this 5 s window only (earlier versions averaged since start).
+        grab = (s.t_grab - self.stat_grab) / max(1, n) * 1000
+        infer = (s.t_infer - self.stat_infer) / max(1, n) * 1000
         full = (s.n_full - self.stat_full) / max(1, n) * 100
-        print(f"  [stats] {n / dt:4.1f} scans/s ({full:3.0f}% full-res) | unchanged {s.n_unchanged} | "
+        print(f"  [stats] {n / dt:4.1f} scans/s ({full:3.0f}% full-res) | unchanged {s.n_unchanged - self.stat_unch:3d} | "
               f"grab {grab:4.1f} ms | detect {infer:4.1f} ms | CPU {cpu:4.1f}% of one thread "
               f"({cpu / os.cpu_count():.2f}% of the 7500F)")
         self.stat_t, self.stat_cpu, self.stat_n, self.stat_full = now, time.process_time(), s.n_scans, s.n_full
+        self.stat_grab, self.stat_infer, self.stat_unch = s.t_grab, s.t_infer, s.n_unchanged
 
     def tick(self):
         s = self.state
@@ -776,6 +806,19 @@ def selftest(args):
     # Two-scan confirmation.
     weak, strong = (0, 0, 50, 50, "BUTTOCKS_COVERED", 0.4), (0, 0, 50, 50, "BUTTOCKS_EXPOSED", 0.9)
     assert confirm([weak], []) == [] and confirm([weak], [weak]) == [weak] and confirm([strong], []) == [strong]
+    # Clothed people (gameplay frames): a man's back as "covered buttocks", a crop top
+    # next to a half-bare belly, a bare male chest as "female breast" are all dropped.
+    back = (500, 300, 200, 200, "BUTTOCKS_COVERED", 0.41)
+    crop = [(500, 300, 100, 80, "FEMALE_BREAST_COVERED", 0.73), (500, 390, 100, 60, "BELLY_EXPOSED", 0.50)]
+    chest = (1500, 100, 390, 300, "FEMALE_BREAST_EXPOSED", 0.71)
+    strict_thr, strict_cls = LEVELS["strict"]
+    assert select_covers([back, chest] + crop, set(strict_cls), strict_thr) == [], "clothed people must not be covered"
+    bikini = [(500, 300, 100, 80, "FEMALE_BREAST_COVERED", 0.66), (500, 390, 100, 60, "BELLY_EXPOSED", 0.67)]
+    assert len(select_covers(bikini, set(strict_cls), strict_thr)) == 1, "bikini must be covered on strict"
+    # Anti-blink: a box missed for one scan stays; missed twice, it goes.
+    b1 = (0, 0, 50, 50)
+    kept, m = carry_over([], [b1], {})
+    assert kept == [b1] and carry_over([], kept, m)[0] == []
     # Visibility guards.
     W, H = 2560, 1440
     small = plan_covers([(100, 100, 200, 300)], W, H, 0.15, 40, "blackout", 0.12, 0.35)
@@ -806,7 +849,7 @@ def parse_args():
                    help="a single cover bigger than this share of the screen is blurred, not blacked out")
     p.add_argument("--cap", type=float, default=0.35,
                    help="if covers add up to more than this share of the screen, all are blurred")
-    p.add_argument("--hold", type=float, default=0.35, help="seconds a box stays after its last detection")
+    p.add_argument("--hold", type=float, default=0.5, help="seconds a box stays after its last detection")
     p.add_argument("--scan-fps", type=float, default=None,
                    help="scans per second while nothing is caged (default: 12, or 20 on strict)")
     p.add_argument("--track-fps", type=float, default=30, help="scans per second while something is caged")

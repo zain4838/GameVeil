@@ -14,6 +14,16 @@ python tests/eval_frames.py path/to/frames tests/labels_gta6_trailers.json
 |---|---|---|
 | Strict: swimwear scenes caught | almost none (0/9 beach-video frames) | 5/9 trailer scenes, 9/9 beach-video frames |
 | Strict: false-alarm frames (no swimwear or nudity) | n/a | 1/126 (a car seat; two-scan confirmation usually filters it) |
+
+## v1.0.2: clothed people in gameplay
+
+In play, v1.0.1 on strict covered a clothed Jason (back, neck, cap) and Lucia/Mandy in shirts and
+shorts. On 56 gameplay frames the raw model called men's backs and shirts "covered buttocks"
+(0.30–0.41), a crop top "covered breast" (0.73, belly only 0.50) and Jason's bare chest
+"female breast" (0.71). v1.0.2: covered classes (chest, groin, buttocks) need a belly scoring
+≥0.60 next to them (bikinis score 0.67–0.79); unaided nudity needs ≥0.75; bare male chests are
+no longer covered on strict. On all 191 frames (trailers, gameplay, beach video): **0 false
+alarms** on both levels; strict caught 13/18 (4/9 trailer scenes, lost the mud pit; 9/9 beach).
 | Standard: false-alarm frames (the trailers have no nudity) | n/a | 0/126 |
 
 What changed and why:

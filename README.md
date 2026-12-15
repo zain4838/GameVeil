@@ -39,21 +39,23 @@ To uninstall, run `GameVeil.exe --uninstall`.
 |---|---|---|
 | mild | exposed breasts, genitals, buttocks, anus | 0.45 (clear cases only) |
 | **standard** (default) | same as mild | 0.35 (tuned for game graphics) |
-| strict | the above, plus lingerie/swimwear-covered breasts, groin and buttocks, and bare male chests | 0.30, and scans 20×/s instead of 12×/s to keep up with dancing |
+| strict | the above, plus lingerie/swimwear-covered breasts, groin and buttocks (only with bare skin next to them; bare male chests are left alone) | 0.30, and scans 20×/s instead of 12×/s to keep up with dancing |
 
 The model was trained on photos, and game characters usually score lower than real people,
 so `standard` sits below NudeNet's usual 0.4–0.5.
 
 **How it avoids covering the wrong things.** Without extra rules, the model covers T-shirts,
-clouds and bare male chests. GameVeil checks context before covering anything:
+shorts, a man's back, caps, clouds and bare male chests. GameVeil checks context before covering anything:
 
-- A bikini or underwear detection needs a bare belly next to it.
-- A nudity detection needs a bare belly next to it, or high confidence.
-- Weak detections must show up in two scans in a row.
+- A bikini or underwear detection (chest, groin or buttocks) needs a clearly bare belly next
+  to it. A crop top or shorts with a shirt doesn't count.
+- A nudity detection needs a bare belly next to it, or very high confidence.
+- Weak detections must show up in two scans in a row; a cover that's already up survives one
+  missed scan, so it doesn't blink.
 
 It looks at a 640 px view of the screen, and a sharper 960 px view whenever people are on screen.
-Tested on frames from the official GTA VI trailers, standard had no false alarms and strict caught
-the swimwear scenes with one false alarm in 126 frames (see [tests/README.md](tests/README.md)).
+Tested on 126 frames from the official GTA VI trailers and 56 frames of gameplay, neither
+level covered anyone clothed; strict caught every beach-video frame and 4 of 9 trailer swimwear scenes (see [tests/README.md](tests/README.md)).
 
 | Style | Looks like | Cost |
 |---|---|---|
@@ -66,7 +68,7 @@ the swimwear scenes with one false alarm in 126 frames (see [tests/README.md](te
 - Each box gets a 15% margin, capped at 40 px.
 - Any single cover bigger than 12% of the screen is blurred instead of blacked out.
 - If covers add up to more than 35% of the screen, all of them switch to blur.
-- Boxes clear 0.35 s after the content is gone.
+- Boxes clear 0.5 s after the content is gone.
 
 ## Why it barely costs anything on this PC
 
@@ -112,7 +114,7 @@ Add options after the exe in the shortcut's Target (for example
 | `--pad-max 40` | 40 | cap on the margin, in pixels |
 | `--big 0.12` | 0.12 | single covers bigger than this share of the screen are blurred, not black |
 | `--cap 0.35` | 0.35 | if covers add up to more than this share of the screen, all are blurred |
-| `--hold 0.35` | 0.35 | seconds a box stays after its last detection |
+| `--hold 0.5` | 0.5 | seconds a box stays after its last detection |
 | `--monitor 1` | 0 | for a second screen |
 | `--res 960` | 960 | sharper view used when people are on screen (multiple of 32) |
 | `--light-res 640` | 640 | view used otherwise; `0` = always use `--res` |
