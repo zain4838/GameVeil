@@ -20,3 +20,10 @@ The exe isn't code-signed, so Windows SmartScreen may say "Windows protected you
 - **Men are left alone.** "Female" hits under a man's face are dropped, and "covered buttocks" (which mostly hit T-shirt backs) is no longer used.
 - **Strict catches more swimwear:** 24 of 56 real bikini detections, up from 3.
 - Known: strict may still cover a belly-baring crop top or a skin-coloured dress.
+
+## What's new in 1.0.4
+
+- **Covers follow people.** A tracker moves each cover with the person 30 times a second between model scans, and keeps it on when the model briefly loses her. On 30 fps test clips with an in-game scan delay, covers were on target up to 49% more often, and covers left behind on empty spots dropped by about a third.
+- **No flicker from missed scans:** 1 short gap in 600 test frames.
+- Detection now runs in its own thread, so a slow scan never freezes the covers.
+- `--stats` also shows the tracker's time per frame (about 3 ms).

@@ -52,8 +52,13 @@ shorts, a man's back, caps, clouds and bare male chests. GameVeil checks context
 - **Whose body is it?** A "female" detection under a man's face (bare chest, tank top) is dropped.
 - "Covered buttocks" isn't used at all: it fired more on men's T-shirt backs than on bikinis.
 - A nudity detection also needs a bare belly next to it, or very high confidence.
-- Weak detections must show up in two scans in a row; a cover that's already up survives one
-  missed scan, so it doesn't blink.
+- Weak detections must show up in two scans in a row.
+
+**Covers follow people.** The model scans 12-20 times a second, but in-game each scan can take
+50-150 ms on a busy GPU. Between scans a tracker (template matching on the CPU, ~3 ms a frame)
+moves each cover with the person at 30 fps and keeps it on when the model briefly misses her.
+It never starts a cover itself, and drops one on a camera cut, when the model no longer sees any
+part of a person there, or after 2 s without the model confirming it.
 
 It looks at a 640 px view of the screen, and a sharper 960 px view whenever people are on screen.
 Tested on 818 frames (GTA VI gameplay from beaches, pool parties, a nightclub, strip-club exteriors

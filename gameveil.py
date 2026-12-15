@@ -39,7 +39,7 @@ import threading
 import time
 from ctypes import wintypes
 
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 FROZEN = getattr(sys, "frozen", False)  # True when running as GameVeil.exe
 BASE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 
@@ -263,20 +263,111 @@ def confirm(covers, previous):
     return [c for c in covers if c[5] >= SHOW_NOW or any(_near(c, p, 0.5) for p in previous)]
 
 
-def carry_over(boxes, shown, misses):
-    """Anti-blink: a box shown last scan that this scan missed stays up for one more
-    scan (the model often drops a real hit for a single frame). Returns (boxes, misses)."""
-    if not shown:
-        return boxes, {}
-    kept, new_misses = list(boxes), {}
-    for b in shown:
-        if any(_near(b, c, 0.5) for c in boxes):
-            continue
-        m = misses.get(tuple(b[:4]), 0) + 1
-        if m <= 1:
-            kept.append(b)
-            new_misses[tuple(b[:4])] = m
-    return kept, new_misses
+TRACK_TTL = 2.0         # seconds a cover may be carried by the tracker without the model re-confirming it
+TRACK_MIN_MATCH = 0.50  # template match (normalised correlation) below this = target lost
+TRACK_PAD = 0.5         # the tracked patch is the cover plus this much of its size on each side (more texture)
+PRESENCE = 0.30         # any body-part class this confident = a person is there (keeps a carried cover alive)
+CUT_DIFF = 38.0         # mean grey-level change of a 64x36 thumbnail that counts as a camera cut
+
+
+class Tracks:
+    """Keeps covers on people between model scans.
+
+    The model decides what to cover; this only follows those covers frame to frame by
+    template matching (each cover's own patch, searched for near where it was), on a
+    quarter-size greyscale copy of the screen. It never starts a cover by itself. A track
+    ends when its patch stops matching (person hidden or turned away), when the camera cuts,
+    or when the model hasn't re-confirmed it for TRACK_TTL seconds. ~1 ms per cover on CPU."""
+
+    def __init__(self):
+        self.items = []     # dicts: box (x, y, w, h) in frame px, tpl, seen (time last confirmed)
+        self.thumb = None
+
+    @staticmethod
+    def grey(frame, step):
+        return cv2.cvtColor(np.ascontiguousarray(frame[::step, ::step, :3]), cv2.COLOR_BGR2GRAY)
+
+    @staticmethod
+    def step_for(box):
+        return 2 if min(box[2], box[3]) < 64 else 4  # keep templates >= ~16 px
+
+    def _template(self, frame, box, greys):
+        """Grey patch around the cover (padded by TRACK_PAD), and the cover's offset in it."""
+        st = self.step_for(box)
+        g = greys.setdefault(st, self.grey(frame, st))
+        bx, by, bw, bh = box
+        px, py = bw * TRACK_PAD, bh * TRACK_PAD
+        H, W = g.shape
+        x0, y0 = max(0, int((bx - px) / st)), max(0, int((by - py) / st))
+        x1, y1 = min(W, int((bx + bw + px) / st)), min(H, int((by + bh + py) / st))
+        if x1 - x0 < 6 or y1 - y0 < 6:
+            return None, (0, 0)
+        return g[y0:y1, x0:x1].copy(), (bx - x0 * st, by - y0 * st)
+
+    def cut(self, frame):
+        """True if this frame is a camera cut (or a jump) relative to the last one seen."""
+        t = cv2.resize(self.grey(frame, 8), (64, 36), interpolation=cv2.INTER_AREA).astype(np.int16)
+        cut = self.thumb is not None and float(np.abs(t - self.thumb).mean()) > CUT_DIFF
+        self.thumb = t
+        return cut
+
+    def update(self, frame, now, check_cut=True):
+        """Move every track to where its patch is in `frame`; drop lost and stale ones.
+        Returns False if the frame was a camera cut (all tracks dropped)."""
+        if check_cut and self.cut(frame):
+            self.items = []
+            return False
+        greys, keep = {}, []
+        for t in self.items:
+            if now - t["seen"] > TRACK_TTL:
+                continue
+            if t.get("lost") or t["tpl"] is None:
+                keep.append(t)  # held in place until the next scan decides (no flicker)
+                continue
+            st = self.step_for(t["box"])
+            g = greys.setdefault(st, self.grey(frame, st))
+            th, tw = t["tpl"].shape
+            ox, oy = t["off"]
+            x, y = int(round((t["box"][0] - ox) / st)), int(round((t["box"][1] - oy) / st))
+            mx, my = max(6, tw // 2), max(6, th // 2)  # search half a patch around the last position
+            H, W = g.shape
+            x0, y0, x1, y1 = max(0, x - mx), max(0, y - my), min(W, x + tw + mx), min(H, y + th + my)
+            if x1 - x0 < tw or y1 - y0 < th:
+                continue
+            res = cv2.matchTemplate(g[y0:y1, x0:x1], t["tpl"], cv2.TM_CCOEFF_NORMED)
+            _, score, _, loc = cv2.minMaxLoc(res)
+            if not score >= TRACK_MIN_MATCH:  # also catches NaN (flat patches)
+                t["lost"] = True  # stop moving it; the next scan keeps or ends it
+                keep.append(t)
+                continue
+            b = t["box"]
+            t["box"] = ((x0 + loc[0]) * st + ox, (y0 + loc[1]) * st + oy, b[2], b[3])
+            keep.append(t)
+        self.items = keep
+        return True
+
+    def confirm(self, boxes, det_frame, frame, now, presence=None):
+        """Model result for `det_frame` (may be a few frames old): refresh matching tracks,
+        start new ones, drop carried ones where the model no longer sees any part of a
+        person (`presence` boxes; None = don't check), then bring all forward to `frame`."""
+        greys, fresh = {}, []
+        for b in boxes:
+            for t in self.items:
+                if _near(b, t["box"], 0.5):
+                    t["dead"] = True  # replaced by the fresh detection
+            tpl, off = self._template(det_frame, b, greys)
+            fresh.append({"box": tuple(b), "tpl": tpl, "off": off, "seen": now})
+        for t in self.items:
+            if t.get("lost"):
+                t["dead"] = True  # tracker lost it and the model didn't find it again
+            elif presence is not None and not any(_near(t["box"], p, 0.25) for p in presence):
+                t["dead"] = True  # nobody there any more (walked off, or a stuck track)
+        self.items = [t for t in self.items if not t.pop("dead", False)] + fresh
+        if frame is not det_frame and fresh:
+            self.update(frame, now, check_cut=False)  # catch up from the scanned frame
+
+    def boxes(self):
+        return [t["box"] for t in self.items]
 
 
 class Detector:
@@ -316,6 +407,7 @@ class Detector:
         self.set_filter(classes, threshold)
 
         self.buffers = {}
+        self.presence = []  # boxes where the last scan saw any body part (see Tracks.confirm)
         # Warm-up for the monitor's shape at every size we'll use: DirectML compiles
         # shaders per input size on first use. Do it now, not mid-game.
         for r in {res, *extra_res}:
@@ -365,6 +457,12 @@ class Detector:
         out = self.sess.run(None, {self.inp: blob})[0][0]  # (4 + classes, anchors)
         scores = out[4:]
         people = bool(scores.max() >= PEOPLE_GATE)
+        best = scores.max(0)
+        pa = np.flatnonzero(best >= PRESENCE)
+        if pa.size > 64:
+            pa = pa[np.argsort(best[pa])[-64:]]
+        pb = out[:4, pa].T / s
+        self.presence = [(float(x - w / 2), float(y - h / 2), float(w), float(h)) for x, y, w, h in pb]
         rel = scores[self.relevant]                        # (relevant classes, anchors)
         ci, ai = np.nonzero(rel >= FLOOR)                  # every (class, anchor) pair worth a look
         if ai.size == 0:
@@ -462,14 +560,55 @@ class State:
         self.hud_pinned = False
         self.toast = None  # (text, seconds), consumed by the overlay thread
         self.n_scans = self.n_unchanged = 0
-        self.t_grab = self.t_infer = 0.0
-        self.n_full = 0
+        self.t_grab = self.t_infer = self.t_track = 0.0
+        self.n_full = self.n_grabs = 0
 
 
 def filter_for(state, args):
     """(threshold, classes) for the current level; --threshold / --classes override it."""
     thr, classes = LEVELS[state.level]
     return (args.threshold if args.threshold is not None else thr), (args.classes or classes)
+
+
+def detection_loop(state, args, det, job):
+    """Runs the model on the newest frame handed over in `job`, in its own thread, so the
+    tracker keeps covers moving at full rate while the GPU is busy (in-game, a scan can
+    take 50-150 ms waiting behind the game's own frames)."""
+    applied_filter = state.filter_version
+    previous = []          # last scan's covers, for two-scan confirmation
+    people_until = 0.0     # full-res scans until this time
+    while not state.quit:
+        if not job["ready"].wait(0.1):
+            continue
+        job["ready"].clear()
+        frame = job["frame"]
+        if state.filter_version != applied_filter:
+            applied_filter = state.filter_version
+            thr, classes = filter_for(state, args)
+            det.set_filter(classes, thr)
+            previous = []
+        try:
+            t1 = time.perf_counter()
+            full = not args.light_res or t1 < people_until
+            dets, people = det.scan(frame, args.res if full else args.light_res)
+            if not full and people:  # someone appeared: look again, properly, right now
+                full = True
+                dets, people = det.scan(frame, args.res)
+            if people:
+                people_until = time.perf_counter() + 2.0
+            covers = select_covers(dets, det.classes, det.thr, not args.no_context)
+            boxes = [c[:4] for c in (covers if args.no_confirm else confirm(covers, previous))]
+            previous = covers
+        except Exception as e:
+            state.error = f"detection failed: {e}"
+            state.quit = True
+            break
+        t2 = time.perf_counter()
+        state.n_scans += 1
+        state.n_full += full
+        state.t_infer += t2 - t1
+        job["result"] = (frame, boxes, applied_filter, list(det.presence))
+        job["busy"] = False
 
 
 def worker(state, args):
@@ -487,71 +626,73 @@ def worker(state, args):
     print(f"  model   : {os.path.basename(args.model)} @ {sizes} on {det.provider}")
     print(f"  context : {'on' if not args.no_context else 'OFF'}")
     idle = args.scan_fps or "12-20 (by level)"
-    print(f"  scanning: {idle} fps idle, {args.track_fps} fps while caging")
+    print(f"  scanning: {idle} scans/s, covers tracked at {args.track_fps} fps")
     state.ready = True
 
+    job = {"ready": threading.Event(), "frame": None, "busy": False, "result": None}
+    threading.Thread(target=detection_loop, args=(state, args, det, job), daemon=True).start()
+    tracks = Tracks()
     applied_filter = state.filter_version
-    had_boxes = False
-    previous = []          # last scan's covers, for two-scan confirmation
-    shown, misses = [], {}  # last scan's boxes, for anti-blink carry-over
-    people_until = 0.0     # full-res scans until this time
+    frame = None           # newest captured frame
+    fresh = False          # frame changed since the last scan was started
+    last_submit, urgent = 0.0, True
     next_t = time.perf_counter()
     while not state.quit:
         if not state.enabled:
+            tracks.items = []
             time.sleep(0.1)
             continue
         if state.filter_version != applied_filter:
             applied_filter = state.filter_version
-            thr, classes = filter_for(state, args)
-            det.set_filter(classes, thr)
-            previous, shown, misses = [], [], {}
+            tracks.items, urgent = [], True
             with state.lock:
                 state.boxes = []
         now = time.perf_counter()
         if now < next_t:
             time.sleep(next_t - now)
             continue
-        active = (now - state.last_hit) < 1.0
-        idle_fps = args.scan_fps or LEVEL_SCAN_FPS[state.level]
-        next_t = now + 1.0 / (args.track_fps if active else idle_fps)
+        scan_fps = args.scan_fps or LEVEL_SCAN_FPS[state.level]
+        next_t = now + 1.0 / (args.track_fps if tracks.items else scan_fps)
 
         t0 = time.perf_counter()
-        frame = cap.grab()
+        grabbed = cap.grab()
         t1 = time.perf_counter()
-        if frame is None:  # screen unchanged: previous result still true
-            state.n_unchanged += 1
-            if had_boxes:
-                state.last_hit = t1
-            continue
-        try:
-            full = not args.light_res or t1 < people_until
-            dets, people = det.scan(frame, args.res if full else args.light_res)
-            if not full and people:  # someone appeared: look again, properly, right now
-                full = True
-                dets, people = det.scan(frame, args.res)
-            if people:
-                people_until = time.perf_counter() + 2.0
-            covers = select_covers(dets, det.classes, det.thr, not args.no_context)
-            boxes = [c[:4] for c in (covers if args.no_confirm else confirm(covers, previous))]
-            boxes, misses = carry_over(boxes, shown, misses)
-            previous, shown = covers, boxes
-        except Exception as e:
-            state.error = f"detection failed: {e}"
-            state.quit = True
-            break
-        t2 = time.perf_counter()
-
-        had_boxes = bool(boxes)
-        if boxes:
-            with state.lock:
-                state.boxes = boxes
-                state.frame = frame  # a reference, not a copy; needed for blur/pixelate covers
-                state.last_hit = t2
-                state.version += 1
-        state.n_scans += 1
-        state.n_full += full
+        state.n_grabs += 1
         state.t_grab += t1 - t0
-        state.t_infer += t2 - t1
+        moved = False
+        if grabbed is None:  # screen unchanged (e.g. paused): what was covered stays covered
+            state.n_unchanged += 1
+            for t in tracks.items:
+                t["seen"] = t1
+        else:
+            frame, fresh = grabbed, True
+            moved = bool(tracks.items)
+            if not tracks.update(frame, t1):
+                urgent = True  # camera cut: covers dropped, rescan right away
+        res = job["result"]
+        if res is not None:
+            job["result"] = None
+            det_frame, boxes, filt, presence = res
+            if filt == applied_filter and frame is not None:
+                tracks.confirm(boxes, det_frame, frame, time.perf_counter(), presence)
+                moved = moved or bool(boxes)
+        state.t_track += time.perf_counter() - t1
+        # Hand the model the newest frame when it's free and a scan is due.
+        if frame is not None and fresh and not job["busy"] and (urgent or now - last_submit >= 1.0 / scan_fps):
+            job["frame"], job["busy"] = frame, True
+            job["ready"].set()
+            last_submit, urgent, fresh = now, False, False
+
+        boxes = tracks.boxes()
+        with state.lock:
+            if boxes:
+                state.last_hit = time.perf_counter()
+                if moved:
+                    state.boxes = boxes
+                    state.frame = frame  # a reference, not a copy; needed for blur/pixelate covers
+                    state.version += 1
+            elif state.boxes:
+                state.boxes = []
     cap.close()
 
 
@@ -642,7 +783,8 @@ class Overlay:
         self.stat_cpu = time.process_time()
         self.stat_n = 0
         self.stat_full = 0
-        self.stat_grab = self.stat_infer = 0.0
+        self.stat_grab = self.stat_infer = self.stat_track = 0.0
+        self.stat_grabs = 0
         self.stat_unch = 0
 
     def hide(self):
@@ -731,14 +873,17 @@ class Overlay:
         n = s.n_scans - self.stat_n
         cpu = (time.process_time() - self.stat_cpu) / dt * 100
         # Averages over this 5 s window only (earlier versions averaged since start).
-        grab = (s.t_grab - self.stat_grab) / max(1, n) * 1000
+        grabs = s.n_grabs - self.stat_grabs
+        grab = (s.t_grab - self.stat_grab) / max(1, grabs) * 1000
+        track = (s.t_track - self.stat_track) / max(1, grabs) * 1000
         infer = (s.t_infer - self.stat_infer) / max(1, n) * 1000
         full = (s.n_full - self.stat_full) / max(1, n) * 100
         print(f"  [stats] {n / dt:4.1f} scans/s ({full:3.0f}% full-res) | unchanged {s.n_unchanged - self.stat_unch:3d} | "
-              f"grab {grab:4.1f} ms | detect {infer:4.1f} ms | CPU {cpu:4.1f}% of one thread "
+              f"grab {grab:4.1f} ms | track {track:4.1f} ms | detect {infer:4.1f} ms | CPU {cpu:4.1f}% of one thread "
               f"({cpu / os.cpu_count():.2f}% of the 7500F)")
         self.stat_t, self.stat_cpu, self.stat_n, self.stat_full = now, time.process_time(), s.n_scans, s.n_full
         self.stat_grab, self.stat_infer, self.stat_unch = s.t_grab, s.t_infer, s.n_unchanged
+        self.stat_grabs, self.stat_track = s.n_grabs, s.t_track
 
     def tick(self):
         s = self.state
@@ -884,10 +1029,22 @@ def selftest(args):
     assert select_covers(clothed, set(strict_cls), strict_thr) == [], "clothed people must not be covered"
     bikini = [(500, 300, 100, 80, "FEMALE_BREAST_COVERED", 0.63, 0.55, 0.7)]
     assert len(select_covers(bikini, set(strict_cls), strict_thr)) == 1, "bikini must be covered on strict"
-    # Anti-blink: a box missed for one scan stays; missed twice, it goes.
-    b1 = (0, 0, 50, 50)
-    kept, m = carry_over([], [b1], {})
-    assert kept == [b1] and carry_over([], kept, m)[0] == []
+    # Tracker: a cover follows a textured patch that moves; a camera cut drops it;
+    # a carried cover with nobody left there is dropped at the next scan.
+    rng = np.random.default_rng(1)
+    tex = cv2.resize(rng.integers(0, 255, (180, 320, 3), dtype=np.uint8), (2560, 1440), interpolation=cv2.INTER_NEAREST)
+    f0 = np.dstack([tex, np.full((1440, 2560), 255, np.uint8)])
+    f1 = np.roll(f0, (24, 40), axis=(0, 1))
+    tr = Tracks()
+    tr.cut(f0)
+    tr.confirm([(1000, 600, 160, 120)], f0, f0, 0.0)
+    assert tr.update(f1, 0.03) and len(tr.items) == 1, tr.items
+    bx, by = tr.boxes()[0][:2]
+    assert abs(bx - 1040) <= 8 and abs(by - 624) <= 8, tr.boxes()
+    assert not tr.update(np.full_like(f1, 230), 0.06) and tr.items == [], "camera cut must drop covers"
+    tr.confirm([(1000, 600, 160, 120)], f0, f0, 0.1)
+    tr.confirm([], f0, f0, 0.2, presence=[(0, 0, 50, 50)])
+    assert tr.items == [], "a carried cover with no person there must be dropped"
     # Visibility guards.
     W, H = 2560, 1440
     small = plan_covers([(100, 100, 200, 300)], W, H, 0.15, 40, "blackout", 0.12, 0.35)

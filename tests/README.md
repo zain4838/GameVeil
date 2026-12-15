@@ -15,6 +15,23 @@ python tests/eval_frames.py path/to/frames tests/labels_gta6_trailers.json
 | Strict: swimwear scenes caught | almost none (0/9 beach-video frames) | 5/9 trailer scenes, 9/9 beach-video frames |
 | Strict: false-alarm frames (no swimwear or nudity) | n/a | 1/126 (a car seat; two-scan confirmation usually filters it) |
 
+## v1.0.4: tracking between scans (30 fps clips)
+
+Two 5-second clips captured at 30 fps (a fight at a pool party, a woman walking at a beach gym),
+replayed with the model's answer arriving 100 ms or 170 ms late, as on a GPU busy with the game.
+"Hit" = the model's own detection on that exact frame has a cover on it; "stray" = a cover where
+the model sees no part of a person on that frame.
+
+| clip, delay | v1.0.3 hit | v1.0.4 hit | v1.0.3 stray | v1.0.4 stray |
+|---|---|---|---|---|
+| pool fight, 100 ms | 125/191 | 137/191 | 41% | 29% |
+| beach gym, 100 ms | 108/135 | 125/135 | 1% | 2% |
+| pool fight, 170 ms | 93/191 | 105/191 | 57% | 41% |
+| beach gym, 170 ms | 69/135 | 103/135 | 15% | 8% |
+
+Short gaps where a cover dropped and came back: 1 in 600 frames. A street clip: no covers at all.
+Remaining strays are covers lagging for a moment during fast camera swings.
+
 ## v1.0.3: 818 frames, hand-labelled detections
 
 627 more gameplay frames (two beach videos, a pool-party video, a nightclub tour, strip-club
