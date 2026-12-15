@@ -770,7 +770,8 @@ def selftest(args):
     fake[0, :4, 0] = fake[0, :4, 1] = [160, 90, 40, 20]
     fake[0, 4 + L.index("FEMALE_BREAST_EXPOSED"), 0] = 0.67
     fake[0, 4 + L.index("MALE_BREAST_EXPOSED"), 1] = 0.38
-    assert det.detect(frame, res=320) == [], "male chest must not count as female breast"
+    labels_found = [c[4] for c in det.detect(frame, detail=True, res=320)]
+    assert "FEMALE_BREAST_EXPOSED" not in labels_found, "male chest must not count as female breast"
     det.sess.run = real_run
     # Two-scan confirmation.
     weak, strong = (0, 0, 50, 50, "BUTTOCKS_COVERED", 0.4), (0, 0, 50, 50, "BUTTOCKS_EXPOSED", 0.9)
