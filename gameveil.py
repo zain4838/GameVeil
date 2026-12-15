@@ -1,0 +1,669 @@
+"""
+GameVeil - real-time on-screen censor overlay for PC games.
+
+Tuned for: Ryzen 5 7500F (6C/12T, no integrated GPU) + Radeon RX 6800 XT.
+
+How it stays out of the game's way:
+  * Detection runs on the 6800 XT through DirectML (ONNX Runtime) with the
+    small 320px NudeNet model: well under 1% of the GPU's time per scan.
+  * Screen capture uses Desktop Duplication, which hands back "nothing new"
+    when the screen hasn't changed, so static screens cost no inference.
+  * Scans run at a low idle rate and only speed up while something is caged.
+  * The overlay window is fully HIDDEN whenever there is nothing to cover, so
+    almost all of the time Windows presents the game exactly as if this
+    program were not running. When shown, it is only as big as the boxes.
+  * Below-normal process priority, one inference thread, no spin-waiting,
+    OpenCV threading off: it never competes with the game for CPU cores.
+
+Hotkeys (work from inside the game):
+  Ctrl+Shift+B  toggle censoring on/off
+  Ctrl+Shift+H  pin/unpin the help card (status + keys)
+  Ctrl+Shift+Q  quit
+
+A help card shows the keys for a few seconds at start, and a short ON/OFF
+notice appears on each toggle. Otherwise nothing is drawn unless pinned.
+
+The game must run in BORDERLESS WINDOWED mode. No window can draw over
+exclusive fullscreen.
+"""
+import argparse
+import ctypes
+import importlib
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from ctypes import wintypes
+
+APP_VERSION = "1.0.0"
+FROZEN = getattr(sys, "frozen", False)  # True when running as GameVeil.exe
+BASE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+
+if sys.platform != "win32":
+    sys.exit("GameVeil runs on Windows only.")
+
+# Physical-pixel coordinates everywhere (must happen before any window/capture).
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    ctypes.windll.user32.SetProcessDPIAware()
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+import tkinter as tk
+
+cv2.setNumThreads(1)  # no OpenCV thread pool spinning on the game's cores
+
+user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
+
+user32.GetAncestor.restype = wintypes.HWND
+user32.GetAncestor.argtypes = [wintypes.HWND, ctypes.c_uint]
+user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetWindowLongW.restype = ctypes.c_long
+user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.SetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.c_size_t]
+
+HWND_TOPMOST = wintypes.HWND(-1)
+SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE, SWP_SHOWWINDOW = 0x1, 0x2, 0x10, 0x40
+SW_HIDE = 0
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT, WS_EX_TOOLWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE = 0x20, 0x80, 0x80000, 0x08000000
+WDA_EXCLUDEFROMCAPTURE = 0x11
+BELOW_NORMAL_PRIORITY_CLASS = 0x4000
+WM_HOTKEY = 0x0312
+MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT = 0x2, 0x4, 0x4000
+
+KEY_COLOR = "#ff00fe"  # painted pixels of this colour are see-through
+
+# NudeNet 3.x class order (used only if it can't be read from the installed package).
+FALLBACK_LABELS = [
+    "FEMALE_GENITALIA_COVERED", "FACE_FEMALE", "BUTTOCKS_EXPOSED", "FEMALE_BREAST_EXPOSED",
+    "FEMALE_GENITALIA_EXPOSED", "MALE_BREAST_EXPOSED", "ANUS_EXPOSED", "FEET_EXPOSED",
+    "BELLY_COVERED", "FEET_COVERED", "ARMPITS_COVERED", "ARMPITS_EXPOSED", "FACE_MALE",
+    "BELLY_EXPOSED", "MALE_GENITALIA_EXPOSED", "ANUS_COVERED", "FEMALE_BREAST_COVERED",
+    "BUTTOCKS_COVERED",
+]
+DEFAULT_CLASSES = ("FEMALE_BREAST_EXPOSED,FEMALE_GENITALIA_EXPOSED,MALE_GENITALIA_EXPOSED,"
+                   "BUTTOCKS_EXPOSED,ANUS_EXPOSED")
+
+
+# --------------------------------------------------------------------------- model
+
+def default_model_path():
+    here = os.path.join(BASE_DIR, "models", "320n.onnx")
+    if os.path.exists(here):
+        return here
+    try:
+        import nudenet
+        return os.path.join(os.path.dirname(nudenet.__file__), "320n.onnx")
+    except Exception:
+        return here
+
+
+def load_labels():
+    try:
+        labels = getattr(importlib.import_module("nudenet.nudenet"), "__labels", None)
+        if labels:
+            return list(labels)
+    except Exception:
+        pass
+    return FALLBACK_LABELS
+
+
+class Detector:
+    def __init__(self, model_path, res, classes, threshold, device):
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        so.enable_mem_pattern = False  # required by DirectML
+        so.intra_op_num_threads = 2 if device == "cpu" else 1
+        so.inter_op_num_threads = 1
+        so.add_session_config_entry("session.intra_op.allow_spinning", "0")  # sleep, don't spin
+
+        providers = []
+        if device == "gpu":
+            if "DmlExecutionProvider" in ort.get_available_providers():
+                # 7500F has no iGPU, so adapter 0 is the 6800 XT.
+                providers.append(("DmlExecutionProvider", {"device_id": 0}))
+            else:
+                print("! DirectML not available (is onnxruntime-directml installed?). Using CPU.")
+        providers.append("CPUExecutionProvider")
+
+        self.sess = ort.InferenceSession(model_path, so, providers=providers)
+        self.provider = self.sess.get_providers()[0]
+        self.inp = self.sess.get_inputs()[0].name
+        self.res = res
+        self.thr = threshold
+
+        labels = load_labels()
+        n_classes = self.sess.get_outputs()[0].shape[1] - 4
+        if n_classes != len(labels):
+            raise RuntimeError(f"model has {n_classes} classes but {len(labels)} labels are known")
+        unknown = set(classes) - set(labels)
+        if unknown:
+            raise RuntimeError(f"unknown classes: {', '.join(sorted(unknown))}")
+        self.want = np.array([l in classes for l in labels])
+
+        self.canvas = np.zeros((res, res, 3), np.uint8)
+        self.blob = np.zeros((1, 3, res, res), np.float32)
+        # Warm-up: DirectML compiles its shaders on the first run. Do it now, not mid-game.
+        for _ in range(3):
+            self.sess.run(None, {self.inp: self.blob})
+
+    def detect(self, frame):
+        """frame: HxWx(3|4) uint8 BGR(A). Returns [(x, y, w, h)] in frame pixels."""
+        h, w = frame.shape[:2]
+        s = self.res / max(h, w)
+        nw, nh = max(1, int(round(w * s))), max(1, int(round(h * s)))
+        # Nearly free pre-decimation (strided view) so the real resize touches few pixels.
+        step = max(1, int(1 / s) // 2)
+        src = np.ascontiguousarray(frame[::step, ::step, :3])
+        small = cv2.resize(src, (nw, nh), interpolation=cv2.INTER_AREA)
+        self.canvas[:] = 0
+        self.canvas[:nh, :nw] = small
+        # BGR HWC uint8 -> RGB CHW float32 [0,1], into a preallocated buffer.
+        np.multiply(self.canvas[:, :, ::-1].transpose(2, 0, 1), 1 / 255.0, out=self.blob[0], casting="unsafe")
+
+        out = self.sess.run(None, {self.inp: self.blob})[0][0]  # (4 + classes, anchors)
+        scores = out[4:]
+        cls = scores.argmax(0)
+        best = scores[cls, np.arange(scores.shape[1])]
+        keep = (best >= self.thr) & self.want[cls]
+        if not keep.any():
+            return []
+        b = out[:4, keep].T / s
+        conf = best[keep]
+        rects = np.stack([b[:, 0] - b[:, 2] / 2, b[:, 1] - b[:, 3] / 2, b[:, 2], b[:, 3]], 1)
+        idx = cv2.dnn.NMSBoxes(rects.tolist(), conf.tolist(), self.thr, 0.45)
+        return [tuple(map(float, rects[i])) for i in np.array(idx).reshape(-1)]
+
+
+# --------------------------------------------------------------------------- capture
+
+class Capture:
+    """Desktop Duplication (bettercam / dxcam). grab() returns None when nothing changed."""
+
+    def __init__(self, monitor):
+        self.cam, self.name = None, "mss"
+        for mod in ("bettercam", "dxcam"):
+            try:
+                cam = importlib.import_module(mod).create(output_idx=monitor, output_color="BGRA")
+                if cam is not None:
+                    self.cam, self.name = cam, mod
+                    break
+            except Exception:
+                pass
+        if self.cam is None:
+            import mss
+            self.sct = mss.mss()
+            self.mon = self.sct.monitors[monitor + 1]
+
+    def grab(self):
+        if self.cam is not None:
+            return self.cam.grab()
+        return np.asarray(self.sct.grab(self.mon))
+
+    def close(self):
+        try:
+            if self.cam is not None:
+                self.cam.release()
+        except Exception:
+            pass
+
+
+# --------------------------------------------------------------------------- worker
+
+class State:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.enabled = True
+        self.quit = False
+        self.error = None
+        self.ready = False
+        self.boxes = []
+        self.frame = None
+        self.version = 0
+        self.last_hit = -1e9
+        self.hud_pinned = False
+        self.toast = None  # (text, seconds), consumed by the overlay thread
+        self.n_scans = self.n_unchanged = 0
+        self.t_grab = self.t_infer = 0.0
+
+
+def worker(state, args):
+    try:
+        cap = Capture(args.monitor)
+        det = Detector(args.model, args.res, args.classes, args.threshold, args.device)
+    except Exception as e:
+        state.error = f"startup failed: {e}"
+        state.quit = True
+        return
+    print(f"  capture : {cap.name}")
+    print(f"  model   : {os.path.basename(args.model)} @ {args.res}px on {det.provider}")
+    print(f"  scanning: {args.scan_fps} fps idle, {args.track_fps} fps while caging")
+    state.ready = True
+
+    keep_frame = args.mode != "blackout"
+    had_boxes = False
+    next_t = time.perf_counter()
+    while not state.quit:
+        if not state.enabled:
+            time.sleep(0.1)
+            continue
+        now = time.perf_counter()
+        if now < next_t:
+            time.sleep(next_t - now)
+            continue
+        active = (now - state.last_hit) < 1.0
+        next_t = now + 1.0 / (args.track_fps if active else args.scan_fps)
+
+        t0 = time.perf_counter()
+        frame = cap.grab()
+        t1 = time.perf_counter()
+        if frame is None:  # screen unchanged: previous result still true
+            state.n_unchanged += 1
+            if had_boxes:
+                state.last_hit = t1
+            continue
+        try:
+            boxes = det.detect(frame)
+        except Exception as e:
+            state.error = f"detection failed: {e}"
+            state.quit = True
+            break
+        t2 = time.perf_counter()
+
+        had_boxes = bool(boxes)
+        if boxes:
+            with state.lock:
+                state.boxes = boxes
+                state.frame = frame if keep_frame else None
+                state.last_hit = t2
+                state.version += 1
+        state.n_scans += 1
+        state.t_grab += t1 - t0
+        state.t_infer += t2 - t1
+    cap.close()
+
+
+def hotkeys(state):
+    ok = user32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, ord("B"))
+    ok &= user32.RegisterHotKey(None, 2, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, ord("Q"))
+    ok &= user32.RegisterHotKey(None, 3, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, ord("H"))
+    if not ok:
+        print("! Could not register some hotkeys (another app owns Ctrl+Shift+B/H/Q).")
+    msg = wintypes.MSG()
+    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+        if msg.message == WM_HOTKEY:
+            if msg.wParam == 1:
+                state.enabled = not state.enabled
+                print("  GameVeil", "ON" if state.enabled else "OFF")
+                state.toast = ("GameVeil  ON" if state.enabled else "GameVeil  OFF", 1.5)
+            elif msg.wParam == 3:
+                state.hud_pinned = not state.hud_pinned
+            elif msg.wParam == 2:
+                state.quit = True
+                return
+
+
+# --------------------------------------------------------------------------- overlay
+
+class Overlay:
+    def __init__(self, state, args, mon):
+        self.state, self.args = state, args
+        self.mx, self.my, self.mw, self.mh = mon["left"], mon["top"], mon["width"], mon["height"]
+        self.visible = False
+        self.drawn = -1
+        self.images = []
+
+        root = self.root = tk.Tk()
+        root.overrideredirect(True)
+        root.attributes("-topmost", True)
+        root.attributes("-transparentcolor", KEY_COLOR)
+        root.configure(bg=KEY_COLOR)
+        self.canvas = tk.Canvas(root, bg=KEY_COLOR, highlightthickness=0, bd=0)
+        self.canvas.place(x=0, y=0, width=self.mw, height=self.mh)
+        root.geometry(f"1x1+{self.mx}+{self.my}")
+        root.update()
+
+        self.hwnd = user32.GetAncestor(root.winfo_id(), 2)  # GA_ROOT
+        ex = user32.GetWindowLongW(self.hwnd, GWL_EXSTYLE)
+        user32.SetWindowLongW(self.hwnd, GWL_EXSTYLE,
+                              ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+        if not user32.SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE):
+            print("! Windows would not exclude the overlay from capture (needs Win10 2004+).")
+            print("  Boxes may flicker because the detector can see them.")
+        user32.ShowWindow(self.hwnd, SW_HIDE)
+
+        # Help card: small, click-through, never focused, hidden from capture.
+        hud = self.hud = tk.Toplevel(root)
+        hud.overrideredirect(True)
+        hud.attributes("-topmost", True)
+        hud.attributes("-alpha", 0.88)
+        hud.configure(bg="#14161a")
+        self.hud_label = tk.Label(hud, bg="#14161a", fg="#f2f2f2", justify="left",
+                                  font=("Segoe UI", 11), padx=14, pady=10)
+        self.hud_label.pack()
+        hud.geometry(f"1x1+{self.mx}+{self.my}")
+        hud.update()
+        self.hud_hwnd = user32.GetAncestor(hud.winfo_id(), 2)
+        ex = user32.GetWindowLongW(self.hud_hwnd, GWL_EXSTYLE)
+        user32.SetWindowLongW(self.hud_hwnd, GWL_EXSTYLE,
+                              ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+        user32.SetWindowDisplayAffinity(self.hud_hwnd, WDA_EXCLUDEFROMCAPTURE)
+        user32.ShowWindow(self.hud_hwnd, SW_HIDE)
+        self.hud_text = None
+        self.hud_visible = False
+        self.toast_text, self.toast_until = None, 0.0
+        state.toast = (None, 6.0)  # full help card for a few seconds at startup
+
+        self.stat_t = time.perf_counter()
+        self.stat_cpu = time.process_time()
+        self.stat_n = 0
+
+    def hide(self):
+        if self.visible:
+            user32.ShowWindow(self.hwnd, SW_HIDE)
+            self.visible = False
+            self.drawn = -1
+
+    def render(self, boxes, frame):
+        a = self.args
+        rects = []
+        for x, y, w, h in boxes:
+            px, py = w * a.pad, h * a.pad
+            x0, y0 = max(0, int(x - px)), max(0, int(y - py))
+            x1, y1 = min(self.mw, int(x + w + px)), min(self.mh, int(y + h + py))
+            if x1 > x0 and y1 > y0:
+                rects.append((x0, y0, x1, y1))
+        if not rects:
+            self.hide()
+            return
+        ux0, uy0 = min(r[0] for r in rects), min(r[1] for r in rects)
+        ux1, uy1 = max(r[2] for r in rects), max(r[3] for r in rects)
+
+        c = self.canvas
+        c.delete("all")
+        self.images.clear()
+        for x0, y0, x1, y1 in rects:
+            lx, ly, w, h = x0 - ux0, y0 - uy0, x1 - x0, y1 - y0
+            if a.mode == "blackout" or frame is None:
+                c.create_rectangle(lx, ly, lx + w, ly + h, fill="#000000", outline="")
+                continue
+            crop = frame[y0:y1, x0:x1, :3]
+            if a.mode == "pixelate":
+                blk = max(12, min(w, h) // 8)
+                small = cv2.resize(crop, (max(1, w // blk), max(1, h // blk)), interpolation=cv2.INTER_AREA)
+                img = cv2.resize(small, (w, h), interpolation=cv2.INTER_NEAREST)
+            else:  # blur: shrink, blur, grow (cheap and very strong)
+                small = cv2.resize(crop, (max(1, w // 10), max(1, h // 10)), interpolation=cv2.INTER_AREA)
+                small = cv2.GaussianBlur(small, (0, 0), 3)
+                img = cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+            from PIL import Image, ImageTk
+            photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)))
+            self.images.append(photo)
+            c.create_image(lx, ly, image=photo, anchor="nw")
+        c.update_idletasks()
+        user32.SetWindowPos(self.hwnd, HWND_TOPMOST, self.mx + ux0, self.my + uy0,
+                            ux1 - ux0, uy1 - uy0, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+        self.visible = True
+
+    def help_text(self):
+        s, a = self.state, self.args
+        status = "ON" if s.enabled else "OFF"
+        if not s.ready and not s.error:
+            status += "  (starting...)"
+        return (f"GameVeil  {status}   ·   {a.mode}\n"
+                f"Ctrl+Shift+B   censoring on / off\n"
+                f"Ctrl+Shift+H   {'unpin' if s.hud_pinned else 'pin'} this card\n"
+                f"Ctrl+Shift+Q   quit")
+
+    def update_hud(self, now):
+        s = self.state
+        if s.toast is not None:
+            text, secs = s.toast
+            s.toast = None
+            self.toast_text, self.toast_until = text, now + secs
+        if s.hud_pinned:
+            text = self.help_text()
+        elif now < self.toast_until:
+            text = self.toast_text or self.help_text()
+        else:
+            text = None
+        if text is None:
+            if self.hud_visible:
+                user32.ShowWindow(self.hud_hwnd, SW_HIDE)
+                self.hud_visible = False
+            return
+        if text != self.hud_text or not self.hud_visible:
+            self.hud_label.configure(text=text)
+            self.hud.update_idletasks()
+            w, h = self.hud.winfo_reqwidth(), self.hud.winfo_reqheight()
+            x, y = self.mx + self.mw - w - 24, self.my + 24
+            user32.SetWindowPos(self.hud_hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+            self.hud_text, self.hud_visible = text, True
+
+    def print_stats(self, now):
+        s = self.state
+        dt = now - self.stat_t
+        if dt < 5:
+            return
+        n = s.n_scans - self.stat_n
+        cpu = (time.process_time() - self.stat_cpu) / dt * 100
+        grab = s.t_grab / max(1, s.n_scans) * 1000
+        infer = s.t_infer / max(1, s.n_scans) * 1000
+        print(f"  [stats] {n / dt:4.1f} scans/s | unchanged {s.n_unchanged} | grab {grab:4.1f} ms | "
+              f"detect {infer:4.1f} ms | CPU {cpu:4.1f}% of one thread "
+              f"({cpu / os.cpu_count():.2f}% of the 7500F)")
+        self.stat_t, self.stat_cpu, self.stat_n = now, time.process_time(), s.n_scans
+
+    def tick(self):
+        s = self.state
+        if s.quit:
+            self.root.destroy()
+            return
+        now = time.perf_counter()
+        with s.lock:
+            version, boxes, frame, last = s.version, s.boxes, s.frame, s.last_hit
+        if s.enabled and boxes and now - last < self.args.hold:
+            if version != self.drawn:
+                self.render(boxes, frame)
+                self.drawn = version
+            elif int(now) != int(now - 0.01):  # once a second: stay above the game
+                user32.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        else:
+            self.hide()
+        self.update_hud(now)
+        if self.args.stats and s.ready:
+            self.print_stats(now)
+        # Poll fast only while caging; otherwise this loop is ~40 cheap wakeups/s.
+        self.root.after(8 if self.visible else 25, self.tick)
+
+    def run(self):
+        self.root.after(25, self.tick)
+        self.root.mainloop()
+
+
+# --------------------------------------------------------------------------- install
+
+INSTALL_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "Programs", "GameVeil")
+INSTALLED_EXE = os.path.join(INSTALL_DIR, "GameVeil.exe")
+VERSION_FILE = os.path.join(INSTALL_DIR, "version.txt")
+CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, DETACHED_PROCESS = 0x10, 0x08000000, 0x8
+
+
+def _powershell(script):
+    subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+                   check=False, creationflags=CREATE_NO_WINDOW)
+
+
+def _ps_quote(path):
+    return "'" + path.replace("'", "''") + "'"
+
+
+def install_or_run():
+    """Running GameVeil.exe from anywhere (e.g. Downloads) installs or updates the copy in
+    %LOCALAPPDATA%\\Programs\\GameVeil, adds Desktop + Start Menu shortcuts, and launches it.
+    Running the installed copy (or a shortcut) just runs."""
+    me = os.path.abspath(sys.executable)
+    if os.path.normcase(me) == os.path.normcase(INSTALLED_EXE):
+        return
+    try:
+        installed = open(VERSION_FILE).read().strip()
+    except OSError:
+        installed = None
+    if installed != APP_VERSION or not os.path.exists(INSTALLED_EXE):
+        print(f"Installing GameVeil {APP_VERSION} to {INSTALL_DIR} ...")
+        os.makedirs(INSTALL_DIR, exist_ok=True)
+        try:
+            shutil.copy2(me, INSTALLED_EXE)
+        except PermissionError:
+            raise SystemExit("The installed GameVeil is running. Quit it (Ctrl+Shift+Q) and try again.")
+        with open(VERSION_FILE, "w") as f:
+            f.write(APP_VERSION)
+        target = _ps_quote(INSTALLED_EXE)
+        workdir = _ps_quote(INSTALL_DIR)
+        _powershell(
+            "$w = New-Object -ComObject WScript.Shell; "
+            "foreach ($d in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) { "
+            "  $s = $w.CreateShortcut((Join-Path $d 'GameVeil.lnk')); "
+            f"  $s.TargetPath = {target}; $s.WorkingDirectory = {workdir}; "
+            "  $s.Description = 'GameVeil censor overlay'; $s.Save() }")
+        print("Installed. Shortcuts added to the Desktop and Start Menu.")
+        print("Next time, just open GameVeil from the Desktop or Start Menu.")
+        print("You can delete the downloaded file.\n")
+        time.sleep(2)
+    subprocess.Popen([INSTALLED_EXE] + sys.argv[1:], cwd=INSTALL_DIR, creationflags=CREATE_NEW_CONSOLE)
+    sys.exit(0)
+
+
+def uninstall():
+    _powershell(
+        "foreach ($d in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) { "
+        "  Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $d 'GameVeil.lnk') }")
+    if os.path.isdir(INSTALL_DIR):
+        # The folder may hold this very exe, so delete it a moment after we exit.
+        subprocess.Popen(f'cmd /c timeout /t 3 /nobreak >nul & rmdir /s /q "{INSTALL_DIR}"',
+                         creationflags=CREATE_NO_WINDOW | DETACHED_PROCESS)
+    print("GameVeil uninstalled (shortcuts removed; program folder is deleted in a few seconds).")
+
+
+def selftest(args):
+    """Headless check used by the build: model loads, inference runs, capture libs import."""
+    det = Detector(args.model, args.res, args.classes, args.threshold, "cpu")
+    frame = np.zeros((1440, 2560, 4), np.uint8)
+    t = time.perf_counter()
+    for _ in range(10):
+        boxes = det.detect(frame)
+    ms = (time.perf_counter() - t) * 100
+    assert boxes == [], boxes
+    # Exercise the box/NMS path with a fake model output.
+    real_run = det.sess.run
+    fake = np.zeros((1, 4 + len(det.want), 6), np.float32)
+    idx = int(np.argmax(det.want))
+    fake[0, :4, 0] = [160, 90, 40, 20]
+    fake[0, 4 + idx, 0] = 0.9
+    det.sess.run = lambda *a, **k: [fake]
+    boxes = det.detect(frame)
+    det.sess.run = real_run
+    assert len(boxes) == 1 and abs(boxes[0][2] - 320) < 1, boxes  # 40px at 320 -> 320px at 2560
+    for mod in ("mss", "bettercam", "PIL.ImageTk"):
+        importlib.import_module(mod)
+    print(f"selftest ok: {det.provider}, {ms:.1f} ms/scan on CPU, providers {ort.get_available_providers()}")
+
+
+# --------------------------------------------------------------------------- main
+
+def parse_args():
+    p = argparse.ArgumentParser(description="GameVeil: real-time censor overlay for PC games.")
+    p.add_argument("--mode", choices=["blackout", "pixelate", "blur"], default="blackout",
+                   help="how to cover (blackout is the cheapest)")
+    p.add_argument("--threshold", type=float, default=0.40, help="detection confidence 0-1 (lower = more cautious)")
+    p.add_argument("--pad", type=float, default=0.15, help="extra margin around each box, as a fraction of its size")
+    p.add_argument("--hold", type=float, default=0.5, help="seconds a box stays after its last detection")
+    p.add_argument("--scan-fps", type=float, default=12, help="scans per second while nothing is caged")
+    p.add_argument("--track-fps", type=float, default=30, help="scans per second while something is caged")
+    p.add_argument("--monitor", type=int, default=0, help="monitor index (0 = primary)")
+    p.add_argument("--device", choices=["gpu", "cpu"], default="gpu", help="gpu = 6800 XT via DirectML")
+    p.add_argument("--model", default=None, help="path to a NudeNet .onnx model (default: bundled 320n)")
+    p.add_argument("--res", type=int, default=320, help="model input size (320 for 320n, 640 for 640m)")
+    p.add_argument("--classes", default=DEFAULT_CLASSES, help="comma-separated NudeNet classes to cover")
+    p.add_argument("--priority", choices=["below", "normal"], default="below", help="process CPU priority")
+    p.add_argument("--cores", default=None, help="pin to logical cores, e.g. 10,11 (default: let Windows decide)")
+    p.add_argument("--stats", action="store_true", help="print timing and CPU use every 5 s")
+    p.add_argument("--version", action="version", version=f"GameVeil {APP_VERSION}")
+    p.add_argument("--uninstall", action="store_true", help="remove the installed copy and its shortcuts")
+    p.add_argument("--no-install", action="store_true", help="run this exe in place without installing")
+    p.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = p.parse_args()
+    a.model = a.model or default_model_path()
+    a.classes = [c.strip() for c in a.classes.split(",") if c.strip()]
+    if a.scan_fps <= 0 or a.track_fps <= 0:
+        p.error("--scan-fps and --track-fps must be positive")
+    return a
+
+
+def main():
+    args = parse_args()
+    if args.uninstall:
+        uninstall()
+        return
+    if not os.path.exists(args.model):
+        sys.exit(f"Model not found: {args.model}\nRun setup.bat first.")
+    if args.selftest:
+        selftest(args)
+        return
+    if FROZEN and not args.no_install:
+        install_or_run()
+
+    proc = kernel32.GetCurrentProcess()
+    if args.priority == "below":
+        kernel32.SetPriorityClass(proc, BELOW_NORMAL_PRIORITY_CLASS)
+    if args.cores:
+        mask = sum(1 << int(c) for c in args.cores.split(","))
+        kernel32.SetProcessAffinityMask(proc, mask)
+
+    import mss
+    with mss.mss() as sct:
+        if args.monitor + 1 >= len(sct.monitors):
+            sys.exit(f"No monitor {args.monitor}; found {len(sct.monitors) - 1}.")
+        mon = dict(sct.monitors[args.monitor + 1])
+
+    print("GameVeil starting (Ctrl+Shift+B toggle, Ctrl+Shift+H help card, Ctrl+Shift+Q quit)")
+    print(f"  monitor : {args.monitor} ({mon['width']}x{mon['height']}), mode: {args.mode}")
+    state = State()
+    threading.Thread(target=worker, args=(state, args), daemon=True).start()
+    threading.Thread(target=hotkeys, args=(state,), daemon=True).start()
+    Overlay(state, args, mon).run()
+    if state.error:
+        sys.exit("GameVeil " + state.error)
+    print("GameVeil stopped.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit as e:
+        # Keep the console open on errors when started by double-click.
+        if FROZEN and e.code not in (0, None) and "--selftest" not in sys.argv:
+            print(e.code if isinstance(e.code, str) else f"Exited with code {e.code}")
+            input("Press Enter to close...")
+        raise
+    except Exception:
+        if not FROZEN or "--selftest" in sys.argv:
+            raise
+        import traceback
+        traceback.print_exc()
+        input("GameVeil crashed (details above). Press Enter to close...")
+        sys.exit(1)

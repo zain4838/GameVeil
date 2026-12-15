@@ -1,0 +1,8 @@
+# Installed by setup.bat. nudenet itself is installed with --no-deps so it
+# doesn't pull in the CPU-only onnxruntime, which would clash with DirectML.
+onnxruntime-directml>=1.17
+opencv-python>=4.8
+numpy>=1.24
+pillow>=10
+mss>=9
+bettercam>=1.0

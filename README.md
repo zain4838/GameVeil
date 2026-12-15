@@ -1,0 +1,92 @@
+# GameVeil
+
+Real-time censor overlay for PC games. It watches the screen, finds explicit
+areas with the open-source NudeNet model, and covers them with a black box,
+pixelation or blur. It never touches the game's files or memory, so it works
+with any game and gives anti-cheat nothing to detect.
+
+Tuned for **Ryzen 5 7500F + Radeon RX 6800 XT** (Windows 10 2004+ / 11).
+
+## Download and run
+
+1. Download **[GameVeil.exe](https://github.com/zain4838/GameVeil/releases/latest/download/GameVeil.exe)**
+   from the latest release.
+2. Double-click it. The first time, it installs itself to
+   `%LOCALAPPDATA%\Programs\GameVeil`, adds Desktop and Start Menu shortcuts, and starts.
+   After that, open **GameVeil** from the shortcut. Running a newer download updates it.
+3. In the game's display settings, pick **Borderless Windowed**
+   (no app can draw over exclusive Fullscreen).
+
+The exe isn't code-signed, so Windows SmartScreen may say "Windows protected your PC".
+Click **More info → Run anyway**.
+
+| Hotkey | Action |
+|---|---|
+| Ctrl+Shift+B | censoring on / off (a short ON/OFF notice appears) |
+| Ctrl+Shift+H | pin / unpin the help card (status and keys) |
+| Ctrl+Shift+Q | quit |
+
+The help card shows the keys for a few seconds at start, then gets out of the way.
+Nothing else is drawn on screen unless something is being covered or you pin the card.
+
+To uninstall, run `GameVeil.exe --uninstall`.
+
+## Why it barely costs anything on this PC
+
+- **Detection runs on the 6800 XT through DirectML**, with the small 320px model.
+  Each scan takes the GPU about a millisecond. At 12 scans a second, that's
+  around 1% of its time. The Ryzen 7500F has no integrated GPU, so it always
+  uses the 6800 XT.
+- **No work when nothing changes.** Desktop Duplication reports "no new frame"
+  for static screens, and those scans are skipped.
+- **Slow when idle, fast only when needed.** It scans 12 times a second normally
+  and 30 times a second only while something is covered.
+- **The overlay window is hidden whenever there's nothing to cover.** Most of the
+  time, Windows draws the game exactly as if GameVeil wasn't running. When it does
+  appear, the window is only as big as the boxes and ignores clicks.
+- **It never fights the game for CPU.** It runs at below-normal priority with one
+  inference thread and doesn't spin-wait, using a few percent of one thread.
+
+A literal 0% impact isn't possible for any program that looks at the screen.
+The goal here is an impact too small to show up in your FPS counter.
+
+## Check the impact yourself
+
+1. Run `GameVeil.exe --stats` (or `run-stats.bat` from source). Every 5 seconds it prints scans per second,
+   capture and detection time, and its CPU use.
+2. Turn on the Adrenalin performance overlay (Ctrl+Shift+O), stand still in
+   a busy spot, and toggle GameVeil with Ctrl+Shift+B. Compare the FPS and
+   frame time.
+
+## Tuning
+
+Add options after the exe in the shortcut's Target (for example
+`...\GameVeil.exe --mode pixelate`), or pass them to `run.bat` when running from source:
+
+| Option | Default | Notes |
+|---|---|---|
+| `--mode blackout\|pixelate\|blur` | blackout | blackout is the cheapest; the others redraw images |
+| `--threshold 0.40` | 0.40 | lower = catches more, more false alarms |
+| `--scan-fps 12` | 12 | raise to 20 to react faster, lower to 8 to save more |
+| `--track-fps 30` | 30 | rate while something is covered (follows motion) |
+| `--pad 0.15` | 0.15 | bigger margin hides lag on fast camera moves |
+| `--hold 0.5` | 0.5 | seconds a box stays after its last detection |
+| `--monitor 1` | 0 | for a second screen |
+| `--device cpu` | gpu | only if DirectML fails |
+| `--cores 10,11` | off | pin to one physical core (logical 10,11) if you want it fully fenced off |
+| `--priority normal` | below | if the game is maxing the CPU and caging gets slow |
+
+## Limits
+
+- Covers rectangles, not outlines. The model sometimes misses things (odd angles,
+  very dark scenes), so treat it as a strong filter, not a guarantee.
+- Expect roughly 50–120 ms from content appearing to the box appearing.
+  The idle scan rate is the main factor.
+- If Windows can't hide the overlay from capture (older than 10 version 2004),
+  boxes may flicker.
+
+## Run from source / build
+
+- From source: install Python 3.11, run `setup.bat`, then `run.bat`.
+- The exe is built on GitHub Actions (`.github/workflows/build.yml`). Every push to `main` builds and
+  self-tests it, and a `v*` tag publishes a release. Bump `APP_VERSION` in `gameveil.py` to match the tag.
