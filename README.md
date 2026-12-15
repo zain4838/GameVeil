@@ -77,7 +77,7 @@ crop tops, which it can't tell from bikini tops (see [tests/README.md](tests/REA
 - Each box gets a 15% margin, capped at 40 px.
 - Any single cover bigger than 12% of the screen is blurred instead of blacked out.
 - If covers add up to more than 35% of the screen, all of them switch to blur.
-- Boxes clear 0.5 s after the content is gone.
+- Covers clear as soon as the tracker or the next scan finds nobody there (at most 2 s without the model confirming them).
 
 ## Why it barely costs anything on this PC
 
