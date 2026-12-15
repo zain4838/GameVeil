@@ -17,6 +17,8 @@ How it stays out of the game's way:
 
 Hotkeys (work from inside the game):
   Ctrl+Shift+B  toggle censoring on/off
+  Ctrl+Shift+L  cycle level: mild / standard / strict
+  Ctrl+Shift+M  cycle style: blackout / pixelate / blur
   Ctrl+Shift+H  pin/unpin the help card (status + keys)
   Ctrl+Shift+Q  quit
 
@@ -93,8 +95,17 @@ FALLBACK_LABELS = [
     "BELLY_EXPOSED", "MALE_GENITALIA_EXPOSED", "ANUS_COVERED", "FEMALE_BREAST_COVERED",
     "BUTTOCKS_COVERED",
 ]
-DEFAULT_CLASSES = ("FEMALE_BREAST_EXPOSED,FEMALE_GENITALIA_EXPOSED,MALE_GENITALIA_EXPOSED,"
-                   "BUTTOCKS_EXPOSED,ANUS_EXPOSED")
+EXPLICIT = ["FEMALE_BREAST_EXPOSED", "FEMALE_GENITALIA_EXPOSED", "MALE_GENITALIA_EXPOSED",
+            "BUTTOCKS_EXPOSED", "ANUS_EXPOSED"]
+# name: (confidence threshold, classes). Game renders score lower than photos,
+# so "standard" sits below NudeNet's usual 0.4-0.5.
+LEVELS = {
+    "mild": (0.45, EXPLICIT),
+    "standard": (0.35, EXPLICIT),
+    "strict": (0.30, EXPLICIT + ["FEMALE_BREAST_COVERED", "FEMALE_GENITALIA_COVERED",
+                                 "BUTTOCKS_COVERED", "MALE_BREAST_EXPOSED"]),
+}
+MODES = ["blackout", "pixelate", "blur"]
 
 
 # --------------------------------------------------------------------------- model
@@ -145,20 +156,24 @@ class Detector:
         self.res = res
         self.thr = threshold
 
-        labels = load_labels()
+        self.labels = load_labels()
         n_classes = self.sess.get_outputs()[0].shape[1] - 4
-        if n_classes != len(labels):
-            raise RuntimeError(f"model has {n_classes} classes but {len(labels)} labels are known")
-        unknown = set(classes) - set(labels)
-        if unknown:
-            raise RuntimeError(f"unknown classes: {', '.join(sorted(unknown))}")
-        self.want = np.array([l in classes for l in labels])
+        if n_classes != len(self.labels):
+            raise RuntimeError(f"model has {n_classes} classes but {len(self.labels)} labels are known")
+        self.set_filter(classes, threshold)
 
         self.canvas = np.zeros((res, res, 3), np.uint8)
         self.blob = np.zeros((1, 3, res, res), np.float32)
         # Warm-up: DirectML compiles its shaders on the first run. Do it now, not mid-game.
         for _ in range(3):
             self.sess.run(None, {self.inp: self.blob})
+
+    def set_filter(self, classes, threshold):
+        unknown = set(classes) - set(self.labels)
+        if unknown:
+            raise RuntimeError(f"unknown classes: {', '.join(sorted(unknown))}")
+        self.want = np.array([l in classes for l in self.labels])
+        self.thr = threshold
 
     def detect(self, frame):
         """frame: HxWx(3|4) uint8 BGR(A). Returns [(x, y, w, h)] in frame pixels."""
@@ -234,16 +249,26 @@ class State:
         self.frame = None
         self.version = 0
         self.last_hit = -1e9
+        self.level = "standard"
+        self.mode = "blackout"
+        self.filter_version = 0  # bumped when level changes
         self.hud_pinned = False
         self.toast = None  # (text, seconds), consumed by the overlay thread
         self.n_scans = self.n_unchanged = 0
         self.t_grab = self.t_infer = 0.0
 
 
+def filter_for(state, args):
+    """(threshold, classes) for the current level; --threshold / --classes override it."""
+    thr, classes = LEVELS[state.level]
+    return (args.threshold if args.threshold is not None else thr), (args.classes or classes)
+
+
 def worker(state, args):
     try:
         cap = Capture(args.monitor)
-        det = Detector(args.model, args.res, args.classes, args.threshold, args.device)
+        thr, classes = filter_for(state, args)
+        det = Detector(args.model, args.res, classes, thr, args.device)
     except Exception as e:
         state.error = f"startup failed: {e}"
         state.quit = True
@@ -253,13 +278,19 @@ def worker(state, args):
     print(f"  scanning: {args.scan_fps} fps idle, {args.track_fps} fps while caging")
     state.ready = True
 
-    keep_frame = args.mode != "blackout"
+    applied_filter = state.filter_version
     had_boxes = False
     next_t = time.perf_counter()
     while not state.quit:
         if not state.enabled:
             time.sleep(0.1)
             continue
+        if state.filter_version != applied_filter:
+            applied_filter = state.filter_version
+            thr, classes = filter_for(state, args)
+            det.set_filter(classes, thr)
+            with state.lock:
+                state.boxes = []
         now = time.perf_counter()
         if now < next_t:
             time.sleep(next_t - now)
@@ -287,7 +318,7 @@ def worker(state, args):
         if boxes:
             with state.lock:
                 state.boxes = boxes
-                state.frame = frame if keep_frame else None
+                state.frame = frame if state.mode != "blackout" else None
                 state.last_hit = t2
                 state.version += 1
         state.n_scans += 1
@@ -300,8 +331,10 @@ def hotkeys(state):
     ok = user32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, ord("B"))
     ok &= user32.RegisterHotKey(None, 2, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, ord("Q"))
     ok &= user32.RegisterHotKey(None, 3, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, ord("H"))
+    ok &= user32.RegisterHotKey(None, 4, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, ord("L"))
+    ok &= user32.RegisterHotKey(None, 5, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, ord("M"))
     if not ok:
-        print("! Could not register some hotkeys (another app owns Ctrl+Shift+B/H/Q).")
+        print("! Could not register some hotkeys (another app owns one of Ctrl+Shift+B/L/M/H/Q).")
     msg = wintypes.MSG()
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
         if msg.message == WM_HOTKEY:
@@ -311,6 +344,16 @@ def hotkeys(state):
                 state.toast = ("GameVeil  ON" if state.enabled else "GameVeil  OFF", 1.5)
             elif msg.wParam == 3:
                 state.hud_pinned = not state.hud_pinned
+            elif msg.wParam == 4:
+                names = list(LEVELS)
+                state.level = names[(names.index(state.level) + 1) % len(names)]
+                state.filter_version += 1
+                print("  level:", state.level)
+                state.toast = (f"Level  {state.level.upper()}", 1.5)
+            elif msg.wParam == 5:
+                state.mode = MODES[(MODES.index(state.mode) + 1) % len(MODES)]
+                print("  style:", state.mode)
+                state.toast = (f"Style  {state.mode}", 1.5)
             elif msg.wParam == 2:
                 state.quit = True
                 return
@@ -397,11 +440,12 @@ class Overlay:
         self.images.clear()
         for x0, y0, x1, y1 in rects:
             lx, ly, w, h = x0 - ux0, y0 - uy0, x1 - x0, y1 - y0
-            if a.mode == "blackout" or frame is None:
+            mode = self.state.mode
+            if mode == "blackout" or frame is None:
                 c.create_rectangle(lx, ly, lx + w, ly + h, fill="#000000", outline="")
                 continue
             crop = frame[y0:y1, x0:x1, :3]
-            if a.mode == "pixelate":
+            if mode == "pixelate":
                 blk = max(12, min(w, h) // 8)
                 small = cv2.resize(crop, (max(1, w // blk), max(1, h // blk)), interpolation=cv2.INTER_AREA)
                 img = cv2.resize(small, (w, h), interpolation=cv2.INTER_NEAREST)
@@ -423,8 +467,10 @@ class Overlay:
         status = "ON" if s.enabled else "OFF"
         if not s.ready and not s.error:
             status += "  (starting...)"
-        return (f"GameVeil  {status}   ·   {a.mode}\n"
+        return (f"GameVeil  {status}   ·   {s.level}   ·   {s.mode}\n"
                 f"Ctrl+Shift+B   censoring on / off\n"
+                f"Ctrl+Shift+L   level  (mild / standard / strict)\n"
+                f"Ctrl+Shift+M   style  (blackout / pixelate / blur)\n"
                 f"Ctrl+Shift+H   {'unpin' if s.hud_pinned else 'pin'} this card\n"
                 f"Ctrl+Shift+Q   quit")
 
@@ -561,7 +607,8 @@ def uninstall():
 
 def selftest(args):
     """Headless check used by the build: model loads, inference runs, capture libs import."""
-    det = Detector(args.model, args.res, args.classes, args.threshold, "cpu")
+    thr, classes = LEVELS["strict"]
+    det = Detector(args.model, args.res, classes, thr, "cpu")
     frame = np.zeros((1440, 2560, 4), np.uint8)
     t = time.perf_counter()
     for _ in range(10):
@@ -587,9 +634,12 @@ def selftest(args):
 
 def parse_args():
     p = argparse.ArgumentParser(description="GameVeil: real-time censor overlay for PC games.")
-    p.add_argument("--mode", choices=["blackout", "pixelate", "blur"], default="blackout",
-                   help="how to cover (blackout is the cheapest)")
-    p.add_argument("--threshold", type=float, default=0.40, help="detection confidence 0-1 (lower = more cautious)")
+    p.add_argument("--mode", choices=MODES, default="blackout",
+                   help="how to cover at start (blackout is the cheapest); Ctrl+Shift+M cycles")
+    p.add_argument("--level", choices=list(LEVELS), default="standard",
+                   help="what to cover at start; Ctrl+Shift+L cycles")
+    p.add_argument("--threshold", type=float, default=None,
+                   help="override the level's confidence threshold 0-1 (lower = more cautious)")
     p.add_argument("--pad", type=float, default=0.15, help="extra margin around each box, as a fraction of its size")
     p.add_argument("--hold", type=float, default=0.5, help="seconds a box stays after its last detection")
     p.add_argument("--scan-fps", type=float, default=12, help="scans per second while nothing is caged")
@@ -598,7 +648,7 @@ def parse_args():
     p.add_argument("--device", choices=["gpu", "cpu"], default="gpu", help="gpu = 6800 XT via DirectML")
     p.add_argument("--model", default=None, help="path to a NudeNet .onnx model (default: bundled 320n)")
     p.add_argument("--res", type=int, default=320, help="model input size (320 for 320n, 640 for 640m)")
-    p.add_argument("--classes", default=DEFAULT_CLASSES, help="comma-separated NudeNet classes to cover")
+    p.add_argument("--classes", default=None, help="override the level's classes (comma-separated NudeNet names)")
     p.add_argument("--priority", choices=["below", "normal"], default="below", help="process CPU priority")
     p.add_argument("--cores", default=None, help="pin to logical cores, e.g. 10,11 (default: let Windows decide)")
     p.add_argument("--stats", action="store_true", help="print timing and CPU use every 5 s")
@@ -608,7 +658,8 @@ def parse_args():
     p.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
     a = p.parse_args()
     a.model = a.model or default_model_path()
-    a.classes = [c.strip() for c in a.classes.split(",") if c.strip()]
+    if a.classes:
+        a.classes = [c.strip() for c in a.classes.split(",") if c.strip()]
     if a.scan_fps <= 0 or a.track_fps <= 0:
         p.error("--scan-fps and --track-fps must be positive")
     return a
@@ -641,8 +692,9 @@ def main():
         mon = dict(sct.monitors[args.monitor + 1])
 
     print("GameVeil starting (Ctrl+Shift+B toggle, Ctrl+Shift+H help card, Ctrl+Shift+Q quit)")
-    print(f"  monitor : {args.monitor} ({mon['width']}x{mon['height']}), mode: {args.mode}")
+    print(f"  monitor : {args.monitor} ({mon['width']}x{mon['height']}), level: {args.level}, style: {args.mode}")
     state = State()
+    state.level, state.mode = args.level, args.mode
     threading.Thread(target=worker, args=(state, args), daemon=True).start()
     threading.Thread(target=hotkeys, args=(state,), daemon=True).start()
     Overlay(state, args, mon).run()

@@ -23,6 +23,8 @@ Click **More info → Run anyway**.
 | Hotkey | Action |
 |---|---|
 | Ctrl+Shift+B | censoring on / off (a short ON/OFF notice appears) |
+| Ctrl+Shift+L | level: mild → standard → strict |
+| Ctrl+Shift+M | style: blackout → pixelate → blur |
 | Ctrl+Shift+H | pin / unpin the help card (status and keys) |
 | Ctrl+Shift+Q | quit |
 
@@ -30,6 +32,23 @@ The help card shows the keys for a few seconds at start, then gets out of the wa
 Nothing else is drawn on screen unless something is being covered or you pin the card.
 
 To uninstall, run `GameVeil.exe --uninstall`.
+
+## What it covers
+
+| Level | Covers | Confidence needed |
+|---|---|---|
+| mild | exposed breasts, genitals, buttocks, anus | 0.45 (clear cases only) |
+| **standard** (default) | same as mild | 0.35 (tuned for game graphics) |
+| strict | the above, plus lingerie/swimwear-covered breasts, groin and buttocks, and bare male chests | 0.30 |
+
+The model was trained on photos, and game characters usually score lower than real people,
+so `standard` sits below NudeNet's usual 0.4–0.5.
+
+| Style | Looks like | Cost |
+|---|---|---|
+| **blackout** (default) | solid black box, nothing visible | lowest |
+| pixelate | big mosaic blocks, about 8 across the box, so colours show but no detail | a little more |
+| blur | heavy blur (shrunk 10×, blurred, enlarged) with only vague colours; it isn't see-through | a little more |
 
 ## Why it barely costs anything on this PC
 
@@ -65,8 +84,10 @@ Add options after the exe in the shortcut's Target (for example
 
 | Option | Default | Notes |
 |---|---|---|
-| `--mode blackout\|pixelate\|blur` | blackout | blackout is the cheapest; the others redraw images |
-| `--threshold 0.40` | 0.40 | lower = catches more, more false alarms |
+| `--level mild\|standard\|strict` | standard | starting level (Ctrl+Shift+L cycles) |
+| `--mode blackout\|pixelate\|blur` | blackout | starting style (Ctrl+Shift+M cycles) |
+| `--threshold 0.30` | from level | override the level's confidence: lower catches more, with more false alarms |
+| `--classes A,B,...` | from level | override the level's NudeNet classes |
 | `--scan-fps 12` | 12 | raise to 20 to react faster, lower to 8 to save more |
 | `--track-fps 30` | 30 | rate while something is covered (follows motion) |
 | `--pad 0.15` | 0.15 | bigger margin hides lag on fast camera moves |
