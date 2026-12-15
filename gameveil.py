@@ -39,7 +39,7 @@ import threading
 import time
 from ctypes import wintypes
 
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 FROZEN = getattr(sys, "frozen", False)  # True when running as GameVeil.exe
 BASE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 
@@ -104,8 +104,9 @@ LEVELS = {
     "standard": (0.35, EXPLICIT),
     # Swimwear/underwear. Bare male chests are not covered (the model can't tell a
     # shirtless man from nudity reliably, and in a third-person game it's the player).
-    "strict": (0.30, EXPLICIT + ["FEMALE_BREAST_COVERED", "FEMALE_GENITALIA_COVERED",
-                                 "BUTTOCKS_COVERED"]),
+    # "Covered buttocks" isn't used: on gameplay it fired more on men's T-shirt backs
+    # (up to 0.62) than on bikini bottoms (0.34-0.46). Thongs come through as exposed.
+    "strict": (0.30, EXPLICIT + ["FEMALE_BREAST_COVERED", "FEMALE_GENITALIA_COVERED"]),
 }
 MODES = ["blackout", "pixelate", "blur"]
 # Idle scans per second per level; strict scans faster to keep up with dancing.
@@ -168,6 +169,20 @@ COVERED_SKIN = 0.60                      # belly score that counts as context fo
 EXPLICIT_SKIN = 0.30                     # belly score that counts as context for explicit classes
 SURE_EXPLICIT = 0.75                     # explicit classes this confident need no context (a man's bare chest hit 0.71)
 SURE_COVERED = 0.85                      # covered classes this confident need no context
+# Skin check: share of skin-coloured pixels in a ring around the box (0.75 x its size
+# on each side). Swimwear sits in skin; a T-shirt back, a cap or jeans don't. Cut-offs
+# picked on 135 hand-labelled detections from GTA VI gameplay so that none of the
+# clothed ones pass. (minimum score, minimum skin ring) per class:
+# A chest is judged by the skin *below* it instead (belly vs. shirt/dress fabric), since
+# neck and arms are bare above a T-shirt too.
+RING_RULES = {"FEMALE_BREAST_COVERED": (0.48, 0.40),     # skin below the box
+              "FEMALE_GENITALIA_COVERED": (0.54, 0.65),
+              "BUTTOCKS_EXPOSED": (0.40, 0.20)}
+BELOW_CLASSES = {"FEMALE_BREAST_COVERED", "FEMALE_BREAST_EXPOSED"}
+FEMALE_ONLY = {"FEMALE_BREAST_COVERED", "FEMALE_BREAST_EXPOSED",
+               "FEMALE_GENITALIA_COVERED", "FEMALE_GENITALIA_EXPOSED"}
+FACE_GATE = 0.40                         # a face this confident decides whose body it is
+CONTEXT_RING = 0.30                      # skin ring needed on top of belly/confidence context
 SHOW_NOW = 0.45                          # covers this confident skip two-scan confirmation (the context
                                          # rules already reject clothed people; 0 false alarms unconfirmed)
 PEOPLE_GATE = 0.30                       # any class this confident = people on screen -> full-res scans
@@ -191,6 +206,22 @@ def _iou(a, b):
     return inter / (aw * ah + bw * bh - inter + 1e-9)
 
 
+def _owner_face(d, faces):
+    """Label of the face that most likely belongs to the body part d: the nearest face
+    above it, roughly in line horizontally. None if no face fits."""
+    x, y, w, h = d[:4]
+    cx, best, label = x + w / 2, None, None
+    for f in faces:
+        fx, fy, fw, fh = f[:4]
+        fcx, fcy = fx + fw / 2, fy + fh / 2
+        if fcy > y + h / 2 or abs(fcx - cx) > max(w, fw) * 1.2 or y - fcy > 6 * fh:
+            continue
+        dist = abs(fcx - cx) + max(0.0, y - fcy)
+        if best is None or dist < best:
+            best, label = dist, f[4]
+    return label
+
+
 def select_covers(dets, classes, thr, context=True):
     """dets: [(x, y, w, h, label, score)] from Detector.scan. Returns the ones to cover.
 
@@ -199,18 +230,29 @@ def select_covers(dets, classes, thr, context=True):
     belly = [d for d in dets if d[4] == CONTEXT_SKIN and d[5] >= EXPLICIT_SKIN]
     bare = [d for d in belly if d[5] >= COVERED_SKIN]
     male = [d for d in dets if d[4] == "MALE_BREAST_EXPOSED" and d[5] >= 0.30]
+    faces = [d for d in dets if d[4] in ("FACE_MALE", "FACE_FEMALE") and d[5] >= FACE_GATE]
     out = []
     for d in dets:
         label, score = d[4], d[5]
+        # skin around the box, and below it (see Detector.skin_ring)
+        ring = (d[7] if label in BELOW_CLASSES else d[6]) if len(d) > 7 else 1.0
         if label not in classes or score < thr:
             continue
         if context:
-            if label in NEEDS_CONTEXT and not (score >= SURE_COVERED or any(_near(d, b) for b in bare)):
-                continue
-            if label in EXPLICIT and not (score >= SURE_EXPLICIT or any(_near(d, b) for b in belly)):
-                continue
+            rule = RING_RULES.get(label)
+            by_skin = rule is not None and score >= rule[0] and ring >= rule[1]
+            if label in NEEDS_CONTEXT:
+                ctx = score >= SURE_COVERED or any(_near(d, b) for b in bare)
+                if not (by_skin or (ctx and ring >= CONTEXT_RING)):
+                    continue
+            if label in EXPLICIT:
+                ctx = score >= SURE_EXPLICIT or any(_near(d, b) for b in belly)
+                if not (by_skin or (ctx and ring >= CONTEXT_RING)):
+                    continue
             if label == "FEMALE_BREAST_EXPOSED" and any(_iou(d, m) > 0.3 for m in male):
                 continue
+            if label in FEMALE_ONLY and _owner_face(d, faces) == "FACE_MALE":
+                continue  # a "female" hit on a man (bare chest, tank top, shirt)
         out.append(d)
     return out
 
@@ -289,7 +331,7 @@ class Detector:
         self.classes = set(classes)
         self.thr = threshold
         # Classes worth extracting: the ones we cover plus the context ones.
-        keep = self.classes | {CONTEXT_SKIN, "MALE_BREAST_EXPOSED"}
+        keep = self.classes | {CONTEXT_SKIN, "MALE_BREAST_EXPOSED", "FACE_MALE", "FACE_FEMALE"}
         self.relevant = np.array([i for i, l in enumerate(self.labels) if l in keep])
         self.want = np.array([l in self.classes for l in self.labels])
 
@@ -314,6 +356,7 @@ class Detector:
         step = max(1, int(1 / s) // 2)
         src = np.ascontiguousarray(frame[::step, ::step, :3])
         small = cv2.resize(src, (nw, nh), interpolation=cv2.INTER_AREA)
+        self.skin = None  # computed lazily, only if something is found
         canvas[:] = 0
         canvas[:nh, :nw] = small
         # BGR HWC uint8 -> RGB CHW float32 [0,1], into a preallocated buffer.
@@ -337,7 +380,28 @@ class Detector:
             for i in np.array(idx).reshape(-1):
                 j = m[i]
                 dets.append(tuple(map(float, rects[j])) + (self.labels[c], float(conf[j])))
+        dets = [d + self.skin_ring(small, d, s) for d in dets]
         return dets, people
+
+    def skin_ring(self, small, d, s):
+        """(around, below): share of skin-coloured pixels in a ring around box d (frame
+        pixels) and in a box-sized area right below it, measured on the model-input image
+        `small` (scale s). YCrCb ranges cover light to dark skin."""
+        if self.skin is None:
+            ycc = cv2.cvtColor(small, cv2.COLOR_BGR2YCrCb)
+            m = cv2.inRange(ycc, (40, 135, 80), (255, 180, 130))
+            self.skin = cv2.integral(m // 255)
+        H, W = small.shape[:2]
+        x, y, w, h = (v * s for v in d[:4])
+        def area(x0, y0, x1, y1):
+            x0, y0 = int(max(0, min(W, x0))), int(max(0, min(H, y0)))
+            x1, y1 = int(max(0, min(W, x1))), int(max(0, min(H, y1)))
+            I = self.skin
+            return int(I[y1, x1] - I[y0, x1] - I[y1, x0] + I[y0, x0]), max(0, x1 - x0) * max(0, y1 - y0)
+        out_n, out_a = area(x - 0.75 * w, y - 0.75 * h, x + 1.75 * w, y + 1.75 * h)
+        in_n, in_a = area(x, y, x + w, y + h)
+        below_n, below_a = area(x, y + h, x + w, y + 2 * h)
+        return (out_n - in_n) / max(1, out_a - in_a), below_n / max(1, below_a)
 
     def detect(self, frame, detail=False, res=None, context=True):
         """Covers for one frame: scan + context rules (no two-scan confirmation)."""
@@ -778,42 +842,47 @@ def selftest(args):
         boxes = det.detect(frame)
     ms = (time.perf_counter() - t) * 100
     assert boxes == [], boxes
-    # Exercise the box/NMS path with a fake model output.
+    # Exercise the box/NMS path with a fake model output, on a skin-coloured frame.
+    skin = np.zeros_like(frame)
+    skin[:] = (120, 160, 210, 255)  # BGRA, inside the skin range
     real_run = det.sess.run
     L = det.labels
     fake = np.zeros((1, 4 + len(L), 6), np.float32)
     fake[0, :4, 0] = [160, 90, 40, 20]
     fake[0, 4 + L.index("BUTTOCKS_EXPOSED"), 0] = 0.9
     det.sess.run = lambda *a, **k: [fake]
-    boxes = det.detect(frame, res=320)
+    boxes = det.detect(skin, res=320)
     assert len(boxes) == 1 and abs(boxes[0][2] - 320) < 1, boxes  # 40px at 320 -> 320px at 2560
-    # Context rules: a covered chest alone (T-shirt) is dropped; next to a bare belly it's kept.
+    assert det.detect(frame, res=320) == [], "no skin around it (clothing): dropped"
+    # Skin check: a covered chest over fabric (T-shirt, dress) is dropped, over skin it's kept.
     fake[:] = 0
     fake[0, :4, 0] = [160, 90, 40, 20]
     fake[0, 4 + L.index("FEMALE_BREAST_COVERED"), 0] = 0.6
-    assert det.detect(frame, res=320) == [], "covered chest without context must be dropped"
-    fake[0, :4, 1] = [160, 120, 40, 20]
-    fake[0, 4 + L.index("BELLY_EXPOSED"), 1] = 0.7
-    assert len(det.detect(frame, res=320)) == 1, "covered chest next to bare belly must be kept"
+    assert det.detect(frame, res=320) == [], "covered chest over fabric must be dropped"
+    assert len(det.detect(skin, res=320)) == 1, "covered chest over bare skin must be kept"
+    # ...unless the face it belongs to is a man's (tank top, bare chest).
+    fake[0, :4, 1] = [160, 60, 14, 14]
+    fake[0, 4 + L.index("FACE_MALE"), 1] = 0.8
+    assert det.detect(skin, res=320) == [], "a 'female' hit under a male face must be dropped"
     # A "female breast" on a male chest is dropped.
     fake[:] = 0
     fake[0, :4, 0] = fake[0, :4, 1] = [160, 90, 40, 20]
     fake[0, 4 + L.index("FEMALE_BREAST_EXPOSED"), 0] = 0.67
     fake[0, 4 + L.index("MALE_BREAST_EXPOSED"), 1] = 0.38
-    labels_found = [c[4] for c in det.detect(frame, detail=True, res=320)]
+    labels_found = [c[4] for c in det.detect(skin, detail=True, res=320)]
     assert "FEMALE_BREAST_EXPOSED" not in labels_found, "male chest must not count as female breast"
     det.sess.run = real_run
     # Two-scan confirmation.
-    weak, strong = (0, 0, 50, 50, "BUTTOCKS_COVERED", 0.4), (0, 0, 50, 50, "BUTTOCKS_EXPOSED", 0.9)
+    weak, strong = (0, 0, 50, 50, "BUTTOCKS_EXPOSED", 0.4), (0, 0, 50, 50, "BUTTOCKS_EXPOSED", 0.9)
     assert confirm([weak], []) == [] and confirm([weak], [weak]) == [weak] and confirm([strong], []) == [strong]
-    # Clothed people (gameplay frames): a man's back as "covered buttocks", a crop top
-    # next to a half-bare belly, a bare male chest as "female breast" are all dropped.
-    back = (500, 300, 200, 200, "BUTTOCKS_COVERED", 0.41)
-    crop = [(500, 300, 100, 80, "FEMALE_BREAST_COVERED", 0.73), (500, 390, 100, 60, "BELLY_EXPOSED", 0.50)]
-    chest = (1500, 100, 390, 300, "FEMALE_BREAST_EXPOSED", 0.71)
+    # Clothed people from gameplay frames, as (x, y, w, h, label, score, skin around, skin below):
+    # a T-shirt back, a T-shirt chest, Jason's cap - none may be covered; a bikini top is.
     strict_thr, strict_cls = LEVELS["strict"]
-    assert select_covers([back, chest] + crop, set(strict_cls), strict_thr) == [], "clothed people must not be covered"
-    bikini = [(500, 300, 100, 80, "FEMALE_BREAST_COVERED", 0.66), (500, 390, 100, 60, "BELLY_EXPOSED", 0.67)]
+    clothed = [(500, 300, 200, 200, "BUTTOCKS_COVERED", 0.62, 0.3, 0.1),
+               (900, 300, 100, 80, "FEMALE_BREAST_COVERED", 0.66, 0.4, 0.05),
+               (1500, 100, 120, 90, "BUTTOCKS_COVERED", 0.62, 0.2, 0.3)]
+    assert select_covers(clothed, set(strict_cls), strict_thr) == [], "clothed people must not be covered"
+    bikini = [(500, 300, 100, 80, "FEMALE_BREAST_COVERED", 0.63, 0.55, 0.7)]
     assert len(select_covers(bikini, set(strict_cls), strict_thr)) == 1, "bikini must be covered on strict"
     # Anti-blink: a box missed for one scan stays; missed twice, it goes.
     b1 = (0, 0, 50, 50)

@@ -39,7 +39,7 @@ To uninstall, run `GameVeil.exe --uninstall`.
 |---|---|---|
 | mild | exposed breasts, genitals, buttocks, anus | 0.45 (clear cases only) |
 | **standard** (default) | same as mild | 0.35 (tuned for game graphics) |
-| strict | the above, plus lingerie/swimwear-covered breasts, groin and buttocks (only with bare skin next to them; bare male chests are left alone) | 0.30, and scans 20×/s instead of 12×/s to keep up with dancing |
+| strict | the above, plus bikini/lingerie tops and bottoms (only with bare skin around them; men are left alone) | 0.30, and scans 20×/s instead of 12×/s to keep up with dancing |
 
 The model was trained on photos, and game characters usually score lower than real people,
 so `standard` sits below NudeNet's usual 0.4–0.5.
@@ -47,15 +47,19 @@ so `standard` sits below NudeNet's usual 0.4–0.5.
 **How it avoids covering the wrong things.** Without extra rules, the model covers T-shirts,
 shorts, a man's back, caps, clouds and bare male chests. GameVeil checks context before covering anything:
 
-- A bikini or underwear detection (chest, groin or buttocks) needs a clearly bare belly next
-  to it. A crop top or shorts with a shirt doesn't count.
-- A nudity detection needs a bare belly next to it, or very high confidence.
+- **Skin check.** Swimwear sits in bare skin; a T-shirt, a cap, jeans or a dress don't. A bikini
+  top needs bare skin below it (belly), a bikini bottom or bare buttocks need skin around them.
+- **Whose body is it?** A "female" detection under a man's face (bare chest, tank top) is dropped.
+- "Covered buttocks" isn't used at all: it fired more on men's T-shirt backs than on bikinis.
+- A nudity detection also needs a bare belly next to it, or very high confidence.
 - Weak detections must show up in two scans in a row; a cover that's already up survives one
   missed scan, so it doesn't blink.
 
 It looks at a 640 px view of the screen, and a sharper 960 px view whenever people are on screen.
-Tested on 126 frames from the official GTA VI trailers and 56 frames of gameplay, neither
-level covered anyone clothed; strict caught every beach-video frame and 4 of 9 trailer swimwear scenes (see [tests/README.md](tests/README.md)).
+Tested on 818 frames (GTA VI gameplay from beaches, pool parties, a nightclub, strip-club exteriors
+and free roam, plus the trailers and a beach video): standard never covered clothing; strict covered
+about half the swimwear the model can see and nothing clothed except a beige dress and belly-baring
+crop tops, which it can't tell from bikini tops (see [tests/README.md](tests/README.md)).
 
 | Style | Looks like | Cost |
 |---|---|---|

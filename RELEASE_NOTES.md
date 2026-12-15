@@ -12,3 +12,11 @@ The exe isn't code-signed, so Windows SmartScreen may say "Windows protected you
 - **No blinking.** A cover that's up stays through one missed scan, and boxes hold 0.5 s.
 - **Faster to appear on camera cuts.** Confident hits show on the first scan instead of waiting for a second.
 - **Honest stats.** `--stats` now shows timings for the last 5 seconds instead of averages since start.
+
+## What's new in 1.0.3
+
+- **Tested on 818 GTA VI frames** from beaches, pool parties, a nightclub, strip-club exteriors and free roam; every detection hand-checked.
+- **Skin check.** Swimwear only gets covered when there's bare skin around it (below it, for tops). T-shirts, caps, jeans, denim shorts and tank tops aren't covered: 0 of 66 clothing detections pass.
+- **Men are left alone.** "Female" hits under a man's face are dropped, and "covered buttocks" (which mostly hit T-shirt backs) is no longer used.
+- **Strict catches more swimwear:** 24 of 56 real bikini detections, up from 3.
+- Known: strict may still cover a belly-baring crop top or a skin-coloured dress.

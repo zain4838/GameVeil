@@ -15,6 +15,30 @@ python tests/eval_frames.py path/to/frames tests/labels_gta6_trailers.json
 | Strict: swimwear scenes caught | almost none (0/9 beach-video frames) | 5/9 trailer scenes, 9/9 beach-video frames |
 | Strict: false-alarm frames (no swimwear or nudity) | n/a | 1/126 (a car seat; two-scan confirmation usually filters it) |
 
+## v1.0.3: 818 frames, hand-labelled detections
+
+627 more gameplay frames (two beach videos, a pool-party video, a nightclub tour, strip-club
+exteriors, an hour of free roam), captured fullscreen at 2560x1440. Every model detection
+scoring 0.3+ on them (135) was labelled by eye: 56 real swimwear/skin, 13 borderline (bikini
+tops or crop tops worn with jeans), 66 clothing (T-shirt backs, Jason's cap, tank tops, jeans,
+denim shorts, a Hawaiian shirt).
+
+Scores alone can't separate them (a T-shirt back scored 0.62 as "covered buttocks", real bikini
+bottoms 0.34-0.46), so v1.0.3 adds a skin check (skin-coloured share around the box, or below it
+for chests) and drops "female" hits under a male face. Cut-offs were chosen so no clothing
+detection passes.
+
+| | standard | strict |
+|---|---|---|
+| Labelled swimwear detections covered (of 56) | 5 (thongs) | 24 |
+| Labelled clothing detections covered (of 66) | 0 | 0 |
+| Other frames covered wrongly (191 earlier frames) | 0 | 3: a beige dress (t2_094), two belly-baring crop tops |
+| Beach video | - | 9/9 |
+
+Replaying the scan loop on four 5-second clips at 10 fps: covers land on the women, never on
+Jason, one single-scan gap in 200 frames. Some clear bikinis get no model detection at all for
+seconds at a time (the model's limit; NudeNet's larger 640m model found nothing more).
+
 ## v1.0.2: clothed people in gameplay
 
 In play, v1.0.1 on strict covered a clothed Jason (back, neck, cap) and Lucia/Mandy in shirts and
